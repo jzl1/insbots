@@ -54,6 +54,7 @@ and mirrored in `cvars.txt` at the repository root.
 | `grenades` | `0` | Frag grenade throws. **Opt-in** — set to `1` to enable. |
 | `smoke` | `1` | Smoke grenade deployment to block sightlines. |
 | `m203` | `1` | M16A4/M203 40mm grenade launcher AI for grenadiers. |
+| `launcher_real_reload` | `1` | Real engine reload sequences for RPG-7 and M16A4/M203 (`1` = real reload, `0` = legacy cooldown). |
 | `cover_v2` | `1` | Enables Cover System V2 12-sector evaluation. |
 | `push_order` | `1` | Forces sequential objective targeting on Push-mode maps. |
 

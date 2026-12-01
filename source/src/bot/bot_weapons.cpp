@@ -35,6 +35,15 @@ extern CGlobalVars          *gpGlobals;
 extern IServerPluginHelpers *helpers;
 extern int                   s_offset_m_hMyWeapons;
 extern int                   s_offset_m_hActiveWeapon;
+extern int                   s_offset_m_flNextPrimaryAttack;
+extern int                   s_offset_m_flNextSecondaryAttack;
+extern int                   s_offset_m_iIdleState;
+extern int                   s_offset_m_iAmmoCount;
+extern int                   s_offset_m_bLoaded;
+extern int                   s_offset_m_bSightsUp;
+extern int                   s_offset_m_flSightChangeTime;
+extern int                   s_offset_m_bGrenadeLoaded;
+extern int                   s_offset_m_iGrenades;
 extern CfgVar                insbot_attack;
 extern CfgVar                insbot_debug;
 extern CfgVar                insbot_grenade_cooldown;
@@ -44,6 +53,8 @@ extern CfgVar                insbot_intel_time;
 extern CfgVar                insbot_m203;
 extern CfgVar                insbot_target_vehicles;
 extern CfgVar                insbot_m203_cooldown;
+extern CfgVar                insbot_rpg_cooldown;
+extern CfgVar                insbot_launcher_real_reload;
 extern CfgVar                insbot_m203_max_range;
 extern CfgVar                insbot_m203_min_range;
 extern CfgVar                insbot_m203_obj;
@@ -67,6 +78,16 @@ extern CfgVar                insbot_grenade_a;
 extern CfgVar                insbot_grenade_b;
 extern CfgVar                insbot_grenade_usmc;
 extern CfgVar                insbot_grenade_iraqi;
+
+enum M203RealState
+{
+    M203_IDLE        = 0,
+    M203_RAISE_SIGHT = 1,
+    M203_PRE_RELOAD  = 2,
+    M203_FIRE        = 3,
+    M203_POST_RELOAD = 4,
+    M203_LOWER_SIGHT = 5
+};
 
 // solve the launch angle to lob a projectile of speed V from 'from' so it lands
 // on 'target' under gravity g. Fills yaw/pitch (Source degrees, -pitch = up).
@@ -451,6 +472,234 @@ bool CInsBot::CanRPGFire() const
     return true;
 }
 
+void *CInsBot::GetActiveWeaponBase(const char **outClassName) const
+{
+    if (outClassName) *outClassName = 0;
+    if (!m_edict || m_edict->IsFree() || !engine || s_offset_m_hActiveWeapon < 0)
+        return 0;
+
+    IServerUnknown *pUnk = m_edict->GetUnknown();
+    if (!pUnk) return 0;
+    char *playerBase = (char *)pUnk->GetBaseEntity();
+    if (!playerBase) return 0;
+
+    int hWeapon = *(int *)(playerBase + s_offset_m_hActiveWeapon);
+    int weaponIndex = hWeapon & 0xFFF;
+    if (weaponIndex <= 0 || weaponIndex >= 2048)
+        return 0;
+
+    edict_t *weaponEdict = engine->PEntityOfEntIndex(weaponIndex);
+    if (!weaponEdict || weaponEdict->IsFree() || !weaponEdict->GetUnknown())
+        return 0;
+
+    IServerNetworkable *networkable = weaponEdict->GetUnknown()->GetNetworkable();
+    if (outClassName)
+        *outClassName = networkable ? networkable->GetClassName() : 0;
+    return weaponEdict->GetUnknown()->GetBaseEntity();
+}
+
+bool CInsBot::UseRealRpgReload() const
+{
+    return insbot_launcher_real_reload.GetBool()
+        && s_offset_m_hActiveWeapon >= 0
+        && s_offset_m_flNextPrimaryAttack >= 0
+        && s_offset_m_iAmmoCount >= 0
+        && s_offset_m_bLoaded >= 0;
+}
+
+bool CInsBot::UseRealM203Reload() const
+{
+    return insbot_launcher_real_reload.GetBool()
+        && s_offset_m_hActiveWeapon >= 0
+        && s_offset_m_flNextPrimaryAttack >= 0
+        && s_offset_m_flNextSecondaryAttack >= 0
+        && s_offset_m_bSightsUp >= 0
+        && s_offset_m_flSightChangeTime >= 0
+        && s_offset_m_bGrenadeLoaded >= 0
+        && s_offset_m_iGrenades >= 0;
+}
+
+void CInsBot::SyncRpgReserveAmmo(void *weaponBase) const
+{
+    if (!weaponBase || s_offset_m_iAmmoCount < 0 || s_offset_m_bLoaded < 0)
+        return;
+    const WeaponProfile *rpgWp = WeaponFind("rpg7");
+    if (!rpgWp) return;
+    int limit = CombatReserveMags(rpgWp);
+    int remaining = limit - m_reloadMags[WC_RPG];
+    if (remaining < 0) remaining = 0;
+
+    bool loaded = *(bool *)((char *)weaponBase + s_offset_m_bLoaded);
+    int expectedReserve = loaded ? (remaining > 0 ? remaining - 1 : 0) : remaining;
+    int *pAmmo = (int *)((char *)weaponBase + s_offset_m_iAmmoCount);
+    if (*pAmmo != expectedReserve)
+        *pAmmo = expectedReserve;
+}
+
+void CInsBot::SyncM203ReserveAmmo(void *weaponBase) const
+{
+    if (!weaponBase || s_offset_m_iGrenades < 0 || s_offset_m_bGrenadeLoaded < 0)
+        return;
+    const WeaponProfile *m203Wp = WeaponFind("m203");
+    if (!m203Wp) return;
+    int limit = CombatReserveMags(m203Wp);
+    int remaining = limit - m_reloadMags[WC_GRENADE_LAUNCHER];
+    if (remaining < 0) remaining = 0;
+
+    bool loaded = *(bool *)((char *)weaponBase + s_offset_m_bGrenadeLoaded);
+    int expectedReserve = loaded ? (remaining > 0 ? remaining - 1 : 0) : remaining;
+    int *pGrenades = (int *)((char *)weaponBase + s_offset_m_iGrenades);
+    if (*pGrenades != expectedReserve)
+        *pGrenades = expectedReserve;
+}
+
+bool CInsBot::IsRpgReadyToFire(float now) const
+{
+    if (!CanRPGFire() || now < m_nextRpg)
+        return false;
+    if (!UseRealRpgReload())
+        return true;
+
+    const char *cls = 0;
+    void *weaponBase = GetActiveWeaponBase(&cls);
+    if (!weaponBase || !cls || !strstr(cls, "rpg7"))
+        return false;
+
+    bool loaded = *(bool *)((char *)weaponBase + s_offset_m_bLoaded);
+    float nextPri = *(float *)((char *)weaponBase + s_offset_m_flNextPrimaryAttack);
+    if (!loaded || now < nextPri)
+        return false;
+
+    if (s_offset_m_iIdleState >= 0)
+    {
+        int idleState = *(int *)((char *)weaponBase + s_offset_m_iIdleState);
+        if (idleState == 1)
+            return false;
+    }
+    return true;
+}
+
+bool CInsBot::IsM203SightsUp() const
+{
+    if (s_offset_m_bSightsUp < 0)
+        return false;
+    const char *cls = 0;
+    void *weaponBase = GetActiveWeaponBase(&cls);
+    if (!weaponBase || !cls || !strstr(cls, "m16m203"))
+        return false;
+    return *(bool *)((char *)weaponBase + s_offset_m_bSightsUp);
+}
+
+void CInsBot::UpdateRpgReload(float now, int &buttons)
+{
+    if (!UseRealRpgReload() || !IsHoldingRPG() || m_onSidearm || m_nadeState != 0 || m_traversingLadder)
+    {
+        m_rpgReloading = false;
+        m_rpgReloadDeadline = 0.0f;
+        return;
+    }
+
+    const char *cls = 0;
+    void *weaponBase = GetActiveWeaponBase(&cls);
+    if (!weaponBase || !cls || !strstr(cls, "rpg7"))
+    {
+        m_rpgReloading = false;
+        m_rpgReloadDeadline = 0.0f;
+        return;
+    }
+
+    SyncRpgReserveAmmo(weaponBase);
+
+    bool loaded = *(bool *)((char *)weaponBase + s_offset_m_bLoaded);
+    float nextPri = *(float *)((char *)weaponBase + s_offset_m_flNextPrimaryAttack);
+    int ammoCount = *(int *)((char *)weaponBase + s_offset_m_iAmmoCount);
+
+    if (loaded)
+    {
+        if (m_rpgReloading)
+        {
+            m_rpgReloading = false;
+            m_rpgReloadDeadline = 0.0f;
+            BotDbg("[insbots] %s RPG-7 real reload complete (reserve=%d)\n", m_name, ammoCount);
+        }
+        return;
+    }
+
+    // Tube is unloaded: cannot fire while empty.
+    buttons &= ~IN_ATTACK;
+
+    if (!CanRPGFire() || ammoCount <= 0)
+    {
+        m_rpgReloading = false;
+        m_rpgReloadDeadline = 0.0f;
+        return;
+    }
+
+    // Keep sprint and ADS suppressed so CWeaponINSBase::CanReload() succeeds
+    // and an active reload animation is never canceled.
+    buttons &= ~INS_IN_SPRINT;
+    m_wantAds = false;
+
+    if (now >= nextPri)
+    {
+        if (now >= m_rpgReloadPulseAt)
+        {
+            buttons |= INS_IN_RELOAD;
+            m_rpgReloadPulseAt = now + 0.25f;
+            if (!m_rpgReloading)
+            {
+                m_rpgReloading = true;
+                m_rpgReloadDeadline = now + 8.0f;
+                Say(VOX_RELOAD);
+                BotDbg("[insbots] %s RPG-7 real reload started (reserve=%d)\n", m_name, ammoCount);
+            }
+        }
+    }
+
+    if (m_rpgReloadDeadline > 0.0f && now >= m_rpgReloadDeadline)
+    {
+        m_rpgReloadPulseAt = 0.0f;
+        m_rpgReloadDeadline = now + 8.0f;
+    }
+}
+
+void CInsBot::UpdateM203OrphanSights(float now, int &buttons)
+{
+    if (m_m203State != 0 || !IsHoldingM203() || m_onSidearm || m_nadeState != 0 || m_traversingLadder)
+        return;
+    if (s_offset_m_bSightsUp < 0 || s_offset_m_flSightChangeTime < 0)
+        return;
+
+    const char *cls = 0;
+    void *weaponBase = GetActiveWeaponBase(&cls);
+    if (!weaponBase || !cls || !strstr(cls, "m16m203"))
+        return;
+
+    bool sightsUp = *(bool *)((char *)weaponBase + s_offset_m_bSightsUp);
+    if (!sightsUp)
+        return;
+
+    // If real reload was toggled off while M203 sights were still up, cleanly reset.
+    if (!UseRealM203Reload())
+    {
+        *(bool *)((char *)weaponBase + s_offset_m_bSightsUp) = false;
+        *(float *)((char *)weaponBase + s_offset_m_flSightChangeTime) = 0.0f;
+        return;
+    }
+
+    float sightChangeTime = *(float *)((char *)weaponBase + s_offset_m_flSightChangeTime);
+    float nextPri = *(float *)((char *)weaponBase + s_offset_m_flNextPrimaryAttack);
+    float nextSec = *(float *)((char *)weaponBase + s_offset_m_flNextSecondaryAttack);
+
+    buttons &= ~(IN_ATTACK | INS_IN_SPRINT);
+    m_wantAds = false;
+    if (now >= sightChangeTime && now >= nextSec && now >= nextPri && now >= m_m203ActionNextPulse)
+    {
+        buttons |= INS_IN_ATTACK2;
+        m_m203ActionNextPulse = now + 0.30f;
+    }
+}
+
 void CInsBot::StartM203(float now, const Vector &target)
 {
     extern CfgVar insbot_attack;
@@ -533,12 +782,23 @@ void CInsBot::StartM203(float now, const Vector &target)
     const WeaponProfile *m203Wp = WeaponFind("m203");
     if (m203Wp) m_wp = m203Wp;
 
-    m_m203State = 1;
-    m_m203Timer = now + 0.25f;
     m_m203Aim = target;
     m_m203Yaw = yaw;
     m_m203Pitch = pitch;
-    m_nextM203 = now + insbot_m203_cooldown.GetFloat();
+    m_m203FiredShot = false;
+    m_m203ActionNextPulse = 0.0f;
+
+    if (UseRealM203Reload())
+    {
+        m_m203State = M203_RAISE_SIGHT;
+        m_m203Timer = now + 4.5f;
+    }
+    else
+    {
+        m_m203State = 1;
+        m_m203Timer = now + 0.25f;
+        m_nextM203 = now + insbot_m203_cooldown.GetFloat();
+    }
 
     if (insbot_debug.GetBool())
     {
@@ -555,27 +815,247 @@ void CInsBot::UpdateM203(float now, int &buttons, QAngle &view)
     view.x = m_m203Pitch;
     m_curAngles = view;
 
-    if (m_m203State == 1) // Phase 1: Aim along ballistic arc
+    if (!UseRealM203Reload())
     {
-        if (now >= m_m203Timer)
-        {
-            m_m203State = 2; // Transition to single-tick launch pulse
-        }
-    }
-    else if (m_m203State == 2) // Phase 2: Single-tick launch (m_wp remains m203 so RunMove executes FireLauncherDirect once)
-    {
-        buttons |= IN_ATTACK;
-        m_m203State = 3;
-        m_m203Timer = now + 0.35f; // Settle cooldown after launch
-    }
-    else if (m_m203State == 3) // Phase 3: Settle complete, restore rifle weapon profile
-    {
-        if (now >= m_m203Timer)
+        // Seamless recovery if launcher_real_reload was toggled to 0 mid-sequence.
+        if (m_m203State > 3)
         {
             m_m203State = 0;
+            m_m203FiredShot = false;
+            const WeaponProfile *rifleWp = WeaponFind("m16m203");
+            if (rifleWp) m_wp = rifleWp;
+            if (s_offset_m_bSightsUp >= 0 && s_offset_m_flSightChangeTime >= 0)
+            {
+                const char *cls = 0;
+                void *weaponBase = GetActiveWeaponBase(&cls);
+                if (weaponBase && cls && strstr(cls, "m16m203"))
+                {
+                    *(bool *)((char *)weaponBase + s_offset_m_bSightsUp) = false;
+                    *(float *)((char *)weaponBase + s_offset_m_flSightChangeTime) = 0.0f;
+                }
+            }
+            m_nextM203 = now + insbot_m203_cooldown.GetFloat();
+            return;
+        }
+
+        if (m_m203State == 1) // Phase 1: Aim along ballistic arc
+        {
+            if (now >= m_m203Timer)
+            {
+                m_m203State = 2; // Transition to single-tick launch pulse
+            }
+        }
+        else if (m_m203State == 2) // Phase 2: Single-tick launch (m_wp remains m203 so RunMove executes FireLauncherDirect once)
+        {
+            buttons |= IN_ATTACK;
+            m_m203State = 3;
+            m_m203Timer = now + 0.35f; // Settle cooldown after launch
+        }
+        else if (m_m203State == 3) // Phase 3: Settle complete, restore rifle weapon profile
+        {
+            if (now >= m_m203Timer)
+            {
+                m_m203State = 0;
+                const WeaponProfile *rifleWp = WeaponFind("m16m203");
+                if (rifleWp) m_wp = rifleWp;
+                m_nextM203 = now + insbot_m203_cooldown.GetFloat();
+            }
+        }
+        return;
+    }
+
+    // ---- Real engine-driven M16A4/M203 raise -> fire -> reload -> lower flow ----
+    buttons &= ~(INS_IN_SPRINT | INS_IN_ATTACK3);
+    m_wantAds = false;
+
+    const char *cls = 0;
+    void *weaponBase = GetActiveWeaponBase(&cls);
+    if (!weaponBase || !cls || !strstr(cls, "m16m203"))
+    {
+        m_m203State = M203_IDLE;
+        m_m203FiredShot = false;
+        return;
+    }
+
+    const WeaponProfile *m203Wp = WeaponFind("m203");
+    if (m203Wp) m_wp = m203Wp;
+
+    SyncM203ReserveAmmo(weaponBase);
+
+    bool sightsUp = *(bool *)((char *)weaponBase + s_offset_m_bSightsUp);
+    float sightChangeTime = *(float *)((char *)weaponBase + s_offset_m_flSightChangeTime);
+    bool grenadeLoaded = *(bool *)((char *)weaponBase + s_offset_m_bGrenadeLoaded);
+    int grenades = *(int *)((char *)weaponBase + s_offset_m_iGrenades);
+    float nextPri = *(float *)((char *)weaponBase + s_offset_m_flNextPrimaryAttack);
+    float nextSec = *(float *)((char *)weaponBase + s_offset_m_flNextSecondaryAttack);
+    bool inSightChange = (now < sightChangeTime);
+
+    if (m_m203State == M203_RAISE_SIGHT)
+    {
+        if (sightsUp && !inSightChange && now >= nextPri)
+        {
+            if (grenadeLoaded)
+            {
+                m_m203State = M203_FIRE;
+                m_m203Timer = now + 2.0f;
+                m_m203FiredShot = false;
+            }
+            else if (grenades > 0)
+            {
+                m_m203State = M203_PRE_RELOAD;
+                m_m203Timer = now + 8.0f;
+                m_m203ActionNextPulse = 0.0f;
+                BotDbg("[insbots] %s M203 sights up (unloaded), starting pre-fire reload (reserve=%d)\n",
+                       m_name, grenades);
+            }
+            else
+            {
+                m_m203State = M203_LOWER_SIGHT;
+                m_m203Timer = now + 4.5f;
+                m_m203ActionNextPulse = 0.0f;
+            }
+        }
+        else if (!sightsUp)
+        {
+            if (!inSightChange && now >= nextSec && now >= nextPri && now >= m_m203ActionNextPulse)
+            {
+                buttons |= INS_IN_ATTACK2;
+                m_m203ActionNextPulse = now + 0.30f;
+            }
+        }
+
+        if (m_m203State == M203_RAISE_SIGHT && now >= m_m203Timer)
+        {
+            if (sightsUp)
+            {
+                m_m203State = M203_LOWER_SIGHT;
+                m_m203Timer = now + 4.5f;
+                m_m203ActionNextPulse = 0.0f;
+            }
+            else
+            {
+                m_m203State = M203_IDLE;
+                m_m203FiredShot = false;
+                const WeaponProfile *rifleWp = WeaponFind("m16m203");
+                if (rifleWp) m_wp = rifleWp;
+                m_nextM203 = now + 2.0f;
+            }
+        }
+    }
+    else if (m_m203State == M203_PRE_RELOAD)
+    {
+        if (!sightsUp)
+        {
+            m_m203State = M203_IDLE;
+            m_m203FiredShot = false;
+            const WeaponProfile *rifleWp = WeaponFind("m16m203");
+            if (rifleWp) m_wp = rifleWp;
+            m_nextM203 = now + 2.0f;
+        }
+        else if (grenadeLoaded && now >= nextPri)
+        {
+            m_m203State = M203_FIRE;
+            m_m203Timer = now + 2.0f;
+            m_m203FiredShot = false;
+        }
+        else if (grenades <= 0 || now >= m_m203Timer)
+        {
+            m_m203State = M203_LOWER_SIGHT;
+            m_m203Timer = now + 4.5f;
+            m_m203ActionNextPulse = 0.0f;
+        }
+        else if (!inSightChange && now >= nextPri && now >= m_m203ActionNextPulse)
+        {
+            buttons |= INS_IN_RELOAD;
+            m_m203ActionNextPulse = now + 0.30f;
+        }
+    }
+    else if (m_m203State == M203_FIRE)
+    {
+        if (m_m203FiredShot || !grenadeLoaded)
+        {
+            if (grenades > 0)
+            {
+                m_m203State = M203_POST_RELOAD;
+                m_m203Timer = now + 8.0f;
+                m_m203ActionNextPulse = 0.0f;
+                Say(VOX_RELOAD);
+                BotDbg("[insbots] %s M203 shot fired, starting real 40mm reload (reserve=%d)\n",
+                       m_name, grenades);
+            }
+            else
+            {
+                m_m203State = M203_LOWER_SIGHT;
+                m_m203Timer = now + 4.5f;
+                m_m203ActionNextPulse = 0.0f;
+            }
+        }
+        else if (!sightsUp)
+        {
+            m_m203State = M203_IDLE;
+            m_m203FiredShot = false;
+            const WeaponProfile *rifleWp = WeaponFind("m16m203");
+            if (rifleWp) m_wp = rifleWp;
+            m_nextM203 = now + 2.0f;
+        }
+        else if (now >= m_m203Timer)
+        {
+            m_m203State = M203_LOWER_SIGHT;
+            m_m203Timer = now + 4.5f;
+            m_m203ActionNextPulse = 0.0f;
+        }
+        else if (!inSightChange && now >= nextPri)
+        {
+            buttons |= IN_ATTACK;
+        }
+    }
+    else if (m_m203State == M203_POST_RELOAD)
+    {
+        if (!sightsUp)
+        {
+            m_m203State = M203_IDLE;
+            m_m203FiredShot = false;
             const WeaponProfile *rifleWp = WeaponFind("m16m203");
             if (rifleWp) m_wp = rifleWp;
             m_nextM203 = now + insbot_m203_cooldown.GetFloat();
+        }
+        else if (grenadeLoaded && now >= nextPri)
+        {
+            BotDbg("[insbots] %s M203 real 40mm reload complete (reserve=%d), lowering sight\n",
+                   m_name, grenades);
+            m_m203State = M203_LOWER_SIGHT;
+            m_m203Timer = now + 4.5f;
+            m_m203ActionNextPulse = 0.0f;
+        }
+        else if (grenades <= 0 || now >= m_m203Timer)
+        {
+            m_m203State = M203_LOWER_SIGHT;
+            m_m203Timer = now + 4.5f;
+            m_m203ActionNextPulse = 0.0f;
+        }
+        else if (!inSightChange && now >= nextPri && now >= m_m203ActionNextPulse)
+        {
+            buttons |= INS_IN_RELOAD;
+            m_m203ActionNextPulse = now + 0.30f;
+        }
+    }
+    else if (m_m203State == M203_LOWER_SIGHT)
+    {
+        if ((!sightsUp && !inSightChange && now >= nextPri) || now >= m_m203Timer)
+        {
+            m_m203State = M203_IDLE;
+            m_m203FiredShot = false;
+            const WeaponProfile *rifleWp = WeaponFind("m16m203");
+            if (rifleWp) m_wp = rifleWp;
+            m_nextM203 = now + insbot_m203_cooldown.GetFloat();
+        }
+        else if (sightsUp)
+        {
+            if (!inSightChange && now >= nextSec && now >= nextPri && now >= m_m203ActionNextPulse)
+            {
+                buttons |= INS_IN_ATTACK2;
+                m_m203ActionNextPulse = now + 0.30f;
+            }
         }
     }
 }
@@ -866,17 +1346,38 @@ bool CInsBot::FireLauncherDirect(char *playerBase, const QAngle &view)
     const int INS_MUZZLE_ORIGIN_OFFSET = INS_LINUX_MUZZLE_ORIGIN;
     const int INS_MUZZLE_ANGLE_OFFSET  = INS_LINUX_MUZZLE_ANGLES;
     const int ATTACK_SLOT = 213;
-    const int OFF_SIGHTS_UP = 0x50F;
-    const int OFF_SIGHT_CHANGE_TIME = 0x510;
-    const int OFF_GRENADE_LOADED = 0x514;
+    const int OFF_SIGHTS_UP = (s_offset_m_bSightsUp >= 0) ? s_offset_m_bSightsUp : INS_LINUX_M_B_SIGHTS_UP;
+    const int OFF_SIGHT_CHANGE_TIME = (s_offset_m_flSightChangeTime >= 0) ? s_offset_m_flSightChangeTime : INS_LINUX_M_FL_SIGHT_CHANGE_TIME;
+    const int OFF_GRENADE_LOADED = (s_offset_m_bGrenadeLoaded >= 0) ? s_offset_m_bGrenadeLoaded : INS_LINUX_M_B_GRENADE_LOADED;
 #else
     const int INS_MUZZLE_ORIGIN_OFFSET = 0x10A8;
     const int INS_MUZZLE_ANGLE_OFFSET  = 0x10B4;
     const int ATTACK_SLOT = 212;
-    const int OFF_SIGHTS_UP = 0x4FC;
-    const int OFF_SIGHT_CHANGE_TIME = 0x500;
-    const int OFF_GRENADE_LOADED = 0x504;
+    const int OFF_SIGHTS_UP = (s_offset_m_bSightsUp >= 0) ? s_offset_m_bSightsUp : 0x4FC;
+    const int OFF_SIGHT_CHANGE_TIME = (s_offset_m_flSightChangeTime >= 0) ? s_offset_m_flSightChangeTime : 0x500;
+    const int OFF_GRENADE_LOADED = (s_offset_m_bGrenadeLoaded >= 0) ? s_offset_m_bGrenadeLoaded : 0x504;
 #endif
+
+    const float now = gpGlobals ? gpGlobals->curtime : 0.0f;
+    const bool realRpg = isRPG && UseRealRpgReload();
+    const bool realM203 = isM203 && UseRealM203Reload();
+
+    if (realRpg)
+    {
+        bool loaded = *(bool *)((char *)weaponBase + s_offset_m_bLoaded);
+        float nextPri = *(float *)((char *)weaponBase + s_offset_m_flNextPrimaryAttack);
+        if (!loaded || now < nextPri)
+            return false;
+    }
+    else if (realM203)
+    {
+        bool sightsUp = *(bool *)((char *)weaponBase + OFF_SIGHTS_UP);
+        float sightChangeTime = *(float *)((char *)weaponBase + OFF_SIGHT_CHANGE_TIME);
+        bool grenadeLoaded = *(bool *)((char *)weaponBase + OFF_GRENADE_LOADED);
+        float nextPri = *(float *)((char *)weaponBase + s_offset_m_flNextPrimaryAttack);
+        if (!sightsUp || !grenadeLoaded || now < sightChangeTime || now < nextPri)
+            return false;
+    }
 
     *(float*)(playerBase + INS_MUZZLE_ORIGIN_OFFSET + 0) = muzzle.x;
     *(float*)(playerBase + INS_MUZZLE_ORIGIN_OFFSET + 4) = muzzle.y;
@@ -889,7 +1390,7 @@ bool CInsBot::FireLauncherDirect(char *playerBase, const QAngle &view)
     if (!vtable || !vtable[ATTACK_SLOT])
         return false;
 
-    if (isM203)
+    if (isM203 && !realM203)
     {
         *(bool*)((char*)weaponBase + OFF_SIGHTS_UP) = true;
         *(float*)((char*)weaponBase + OFF_SIGHT_CHANGE_TIME) = 0.0f;
@@ -904,7 +1405,20 @@ bool CInsBot::FireLauncherDirect(char *playerBase, const QAngle &view)
     PrimaryAttackFn primaryAttack = (PrimaryAttackFn)vtable[ATTACK_SLOT];
     primaryAttack(weaponBase);
 
-    if (isM203)
+    if (realRpg)
+    {
+        // Confirm CWeaponRPGBase::PrimaryAttack() actually fired the loaded warhead.
+        if (*(bool *)((char *)weaponBase + s_offset_m_bLoaded))
+            return false;
+    }
+    else if (realM203)
+    {
+        // Confirm CWeaponRifleGrenadeBase::PrimaryAttack() actually fired the 40mm round.
+        if (*(bool *)((char *)weaponBase + OFF_GRENADE_LOADED))
+            return false;
+        m_m203FiredShot = true;
+    }
+    else if (isM203)
     {
         *(bool*)((char*)weaponBase + OFF_SIGHTS_UP) = false;
         *(float*)((char*)weaponBase + OFF_SIGHT_CHANGE_TIME) = 0.0f;

@@ -139,6 +139,7 @@ extern CfgVar insbot_m203_cooldown;
 extern CfgVar insbot_m203_obj;
 extern CfgVar insbot_m203_obj_chance;
 extern CfgVar insbot_rpg_cooldown;
+extern CfgVar insbot_target_vehicles;
 extern CfgVar insbot_patrol;
 extern CfgVar insbot_patrol_chance;
 extern CfgVar insbot_patrol_radius;
@@ -309,7 +310,7 @@ void CInsBot::ThinkDeadReset(float now)
     m_haveAdvanceTarget = false; m_advanceTargetRefresh = 0.0f;
     // fresh loadout next life
     m_onSidearm = false; m_sidearmTemporary = false; m_reloadingClass = -1; memset(m_reloadMags, 0, sizeof(m_reloadMags)); memset(m_roundsFired, 0, sizeof(m_roundsFired)); m_fireAccum = 0.0f; m_lastEngineClip = -1;
-    m_reloadUntil = 0; m_launcherPostFireUntil = 0; m_rpgSpeedDumpUntil = 0; m_rpgSpeedDumpEntIndex = 0; m_nadeState = 0; m_nadeKind = 0; m_m203State = 0; m_m203Pulse = false; m_nextM203 = 0.0f; m_nextRpg = 0.0f; m_nextGrenade = 0.0f; m_nextSmoke = 0.0f; m_firing = false;
+    m_reloadUntil = 0; m_launcherPostFireUntil = 0; m_rpgSpeedDumpUntil = 0; m_rpgSpeedDumpEntIndex = 0; m_nadeState = 0; m_nadeKind = 0; m_m203State = 0; m_m203Pulse = false; m_m203ActionNextPulse = 0.0f; m_m203FiredShot = false; m_rpgReloading = false; m_rpgReloadPulseAt = 0.0f; m_rpgReloadDeadline = 0.0f; m_nextM203 = 0.0f; m_nextRpg = 0.0f; m_nextGrenade = 0.0f; m_nextSmoke = 0.0f; m_firing = false;
     if (m_squadLeaderIndex > 0) g_Bots.StashPendingRespawn(this); // preserve fireteam identity across respawn
     // Reset transient squad order on death — respawn should start in FOLLOW mode
     m_squadOrder = SQUAD_ORDER_FOLLOW;
@@ -361,7 +362,15 @@ void CInsBot::ThinkWeaponAndAmmo(float now)
         if (found && _stricmp(wn, m_wpName))
         {
             _snprintf(m_wpName, sizeof(m_wpName), "%s", wn);
-            m_wp = found;
+            if (m_m203State != 0 && strstr(wn, "m16m203"))
+            {
+                const WeaponProfile *m203Wp = WeaponFind("m203");
+                m_wp = m203Wp ? m203Wp : found;
+            }
+            else
+            {
+                m_wp = found;
+            }
             m_wpToggledMode = false;
             m_fireAccum = 0.0f;
             bool isPrimaryWeapon = (found->combatClass != WC_PISTOL)
@@ -405,7 +414,8 @@ void CInsBot::ThinkWeaponAndAmmo(float now)
                                               || strstr(wepClass, "c4"));
 
                         void *pWepBase = pWep->GetUnknown()->GetBaseEntity();
-                        if (pWepBase)
+                        bool isRpgWeapon = wepClass && (strstr(wepClass, "rpg7") != 0);
+                        if (pWepBase && !isRpgWeapon)
                         {
                             int clip = *(int*)((char*)pWepBase + s_offset_m_iClip1);
                             if (clip >= 0 && !isGrenadeOrMelee)
@@ -433,7 +443,7 @@ void CInsBot::ThinkWeaponAndAmmo(float now)
                                     // are intentionally excluded: their missile creation and weapon
                                     // state are coupled, so rewriting the clip around PrimaryAttack
                                     // can invalidate a newly launched projectile.
-                                    if (!(wp->flags & WF_LAUNCHER))
+                                    if (!(wp->flags & WF_LAUNCHER) && m_m203State == 0 && !IsM203SightsUp())
                                     {
                                         int desiredClip = wp->mag - m_roundsFired[reserveClass];
                                         if (desiredClip < 0) desiredClip = 0;
@@ -448,6 +458,35 @@ void CInsBot::ThinkWeaponAndAmmo(float now)
                                 }
 
                                 m_lastEngineClip = *(int*)((char*)pWepBase + s_offset_m_iClip1);
+                            }
+                        }
+                        else if (pWepBase && isRpgWeapon)
+                        {
+                            // CWeaponRPG7 does not inherit CWeaponBallisticBase (m_iClip is
+                            // past the end of the entity). In real reload mode we sync
+                            // m_iAmmoCount directly; in legacy mode keep givecurrentammo.
+                            if (UseRealRpgReload())
+                            {
+                                SyncRpgReserveAmmo(pWepBase);
+                            }
+                            else
+                            {
+                                const WeaponProfile *wp = (const WeaponProfile *)m_wp;
+                                if (wp)
+                                {
+                                    int reserveClass = CombatClassForWeapon(wp);
+                                    int reserveLimit = CombatReserveMags(wp);
+                                    if (now > m_spawnTime + 1.0f && m_reloadMags[reserveClass] < reserveLimit)
+                                    {
+                                        int rosterSlot = (int)(this - g_Bots.m_bots);
+                                        static float nextGiveAmmoRpg[64] = {0};
+                                        if (rosterSlot >= 0 && rosterSlot < 64 && now > nextGiveAmmoRpg[rosterSlot])
+                                        {
+                                            helpers->ClientCommand(m_edict, "givecurrentammo");
+                                            nextGiveAmmoRpg[rosterSlot] = now + 5.0f;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -533,6 +572,8 @@ void CInsBot::ThinkAlive()
         m_dropHoldSince = 0.0f; m_dropHoldExpired = false;
         m_avoidObj = -1; m_avoidUntil = 0.0f;
         m_nextRpg = 0.0f; m_nextM203 = 0.0f;
+        m_rpgReloading = false; m_rpgReloadPulseAt = 0.0f; m_rpgReloadDeadline = 0.0f;
+        m_m203ActionNextPulse = 0.0f; m_m203FiredShot = false;
         ClearSniperPerchState();
         m_sniperRelocateTime = 0.0f;
         m_compromisedPerchPos = Vector(0, 0, 0); m_compromisedPerchUntil = 0.0f;
@@ -865,7 +906,7 @@ void CInsBot::ThinkAlive()
     //   * m_enemyIndex stays 0.
     //   * pi stays NULL (no GetPlayerInfo call on a vehicle entindex).
     //   * g_Intel and m_leaderSquadThreatEnemy are not called.
-    if (!m_enemyIndex && !suppressCombat && m_vehicleEnemyIndex
+    if (!m_enemyIndex && !suppressCombat && m_m203State == 0 && m_vehicleEnemyIndex
         && VehicleEngageWeaponAllowed())
     {
         edict_t *ve = engine->PEntityOfEntIndex(m_vehicleEnemyIndex);
@@ -940,11 +981,30 @@ void CInsBot::ThinkAlive()
             // rule at bot_think.cpp:1137-1138.
             if (vCanFire && IsHoldingRPG())
             {
-                if (!CanRPGFire() || now < m_nextRpg) vCanFire = false;
+                if (!IsRpgReadyToFire(now)) vCanFire = false;
             }
             else if (vCanFire && IsHoldingM203())
             {
-                if (!CanM203Fire() || now < m_nextM203) vCanFire = false;
+                if (UseRealM203Reload())
+                {
+                    if (insbot_m203.GetBool() && CanM203Fire() && now >= m_nextM203 && m_nadeState == 0
+                        && vdist >= insbot_m203_min_range.GetFloat() && vdist <= insbot_m203_max_range.GetFloat())
+                    {
+                        StartM203(now, vehTarget);
+                        if (m_m203State != 0)
+                        {
+                            UpdateM203(now, buttons, view);
+                            RunMove(0.0f, 0.0f, buttons, view);
+                            return;
+                        }
+                    }
+                    if (insbot_target_vehicles.GetInt() < 2)
+                        vCanFire = false;
+                }
+                else
+                {
+                    if (!CanM203Fire() || now < m_nextM203) vCanFire = false;
+                }
             }
 
             if (vCanFire)
@@ -1173,7 +1233,7 @@ void CInsBot::ThinkAlive()
                     bool sprayAimed = (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f
                                        && muzzlePitchError < 18.0f && muzzlePitchError > -18.0f);
                     bool canFireRPG = fireLosNow && inWeaponRange && aimed && sprayAimed 
-                                   && reactionDone && teamClear && (now >= m_nextRpg);
+                                   && reactionDone && teamClear && IsRpgReadyToFire(now);
 
                     if (canFireRPG)
                     {
@@ -2901,7 +2961,7 @@ overwatch_done:
     // Prevent W-keying into enemies with an empty gun
     bool isDry = (GetClipRemaining() <= 0);
     if (!m_traversingLadder && !m_haveCover
-        && ((engaging && m_reloadUntil > now) || (isDry && m_enemyIndex && !m_onSidearm)))
+        && ((engaging && (m_reloadUntil > now || m_rpgReloading)) || (isDry && m_enemyIndex && !m_onSidearm)))
     {
         if (fwd > 0) fwd = 0.0f;
         side = 0.0f;

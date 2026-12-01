@@ -595,11 +595,16 @@ private:
     bool   m_haveSuppressRepos;           // reposition goal valid
     float  m_nextSuppressRepos;           // throttle for reposition re-selection
     float  m_leaderCoverCheckTime;        // throttle for leader-cover detection (1 Hz)
-    int    m_m203State;        // 0=idle, 1=raising sight, 2=firing, 3=lowering sight
+    int    m_m203State;        // legacy: 0=idle, 1=aim, 2=fire, 3=settle; real: 0=idle, 1=raise, 2=pre-reload, 3=fire, 4=post-reload, 5=lower
     float  m_m203Timer;
     Vector m_m203Aim;
     float  m_m203Yaw, m_m203Pitch;
     bool   m_m203Pulse;
+    float  m_m203ActionNextPulse; // debounce timer for INS_IN_ATTACK2 / INS_IN_RELOAD during real M203 flow
+    bool   m_m203FiredShot;       // true once FireLauncherDirect succeeded in current M203 sequence
+    bool   m_rpgReloading;        // true while engine RPG-7 reload is in progress
+    float  m_rpgReloadPulseAt;    // debounce timer for INS_IN_RELOAD during real RPG-7 reload
+    float  m_rpgReloadDeadline;   // watchdog deadline for real RPG-7 reload
 
     // misc
     float  m_nextUseTime;      // next time we may check-for/press +use (doors)
@@ -628,6 +633,15 @@ bool   m_chosenCoverIsLow;  // true if accepted cover is low-only (crate/sandbag
     bool  IsHoldingRPG() const;
     bool  CanRPGFire() const;
     bool  CanM203Fire() const;
+    bool  UseRealRpgReload() const;
+    bool  UseRealM203Reload() const;
+    bool  IsRpgReadyToFire(float now) const;
+    bool  IsM203SightsUp() const;
+    void *GetActiveWeaponBase(const char **outClassName = 0) const;
+    void  SyncRpgReserveAmmo(void *weaponBase) const;
+    void  SyncM203ReserveAmmo(void *weaponBase) const;
+    void  UpdateRpgReload(float now, int &buttons);
+    void  UpdateM203OrphanSights(float now, int &buttons);
     void  UpdateSquadFollow(float now, float &fwd, float &side, int &buttons, QAngle &view);
     bool  IsSquadFollower() const { return m_squadLeaderIndex > 0; }
     void  SetSquadAssignment(int leaderIndex, int slot, int order);

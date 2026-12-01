@@ -254,6 +254,7 @@ insbot set m203_min_range            "500" // minimum safe distance (Source unit
 insbot set m203_max_range            "3500" // maximum distance (Source units) to fire an M203 40mm grenade
 insbot set m203_cooldown             "15" // min seconds between a bot's M203 grenade shots
 insbot set rpg_cooldown              "3.0" // min seconds between a bot's RPG-7 rocket shots
+insbot set launcher_real_reload      "1" // use real engine reload sequences for RPG-7 and M203 (1=real reload, 0=legacy cooldown)
 insbot set m203_obj                  "1" // allow grenadier bots to pre-clear contested objectives with M203 grenades (0=off)
 insbot set m203_obj_chance           "0.4" // chance to shell a contested objective when in range (0..1)
 

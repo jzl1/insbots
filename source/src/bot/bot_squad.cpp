@@ -730,6 +730,18 @@ void CInsBot::RunMove(float fwd, float side, int buttons, const QAngle &view)
     const int PROBE_MASK_1 = 65536 | 131072 | INS_IN_FORWARD | INS_IN_MOVELEFT;
     const int PROBE_MASK_2 = 65536 | 262144 | INS_IN_BACK | INS_IN_MOVERIGHT;
 
+    float moveNow = gpGlobals ? gpGlobals->curtime : 0.0f;
+    UpdateRpgReload(moveNow, buttons);
+    if (m_m203State != 0 && UseRealM203Reload())
+    {
+        buttons &= ~(INS_IN_SPRINT | INS_IN_ATTACK3);
+        m_wantAds = false;
+    }
+    else
+    {
+        UpdateM203OrphanSights(moveNow, buttons);
+    }
+
     const WeaponProfile *moveWeapon = (const WeaponProfile *)m_wp;
     bool directLauncherAttack = moveWeapon && ((moveWeapon->combatClass == WC_RPG) || (moveWeapon->combatClass == WC_GRENADE_LAUNCHER))
                               && (buttons & IN_ATTACK);
@@ -970,13 +982,28 @@ void CInsBot::RunMove(float fwd, float side, int buttons, const QAngle &view)
                     m_reloadMags[moveWeapon->combatClass]++;
                     if (moveWeapon->combatClass == WC_RPG)
                     {
-                        extern CfgVar insbot_rpg_cooldown;
-                        m_nextRpg = gpGlobals ? gpGlobals->curtime + insbot_rpg_cooldown.GetFloat() : 0.0f;
+                        if (UseRealRpgReload())
+                        {
+                            m_nextRpg = gpGlobals ? gpGlobals->curtime + 0.25f : 0.0f;
+                        }
+                        else
+                        {
+                            extern CfgVar insbot_rpg_cooldown;
+                            m_nextRpg = gpGlobals ? gpGlobals->curtime + insbot_rpg_cooldown.GetFloat() : 0.0f;
+                        }
                     }
                     else if (moveWeapon->combatClass == WC_GRENADE_LAUNCHER)
                     {
-                        extern CfgVar insbot_m203_cooldown;
-                        m_nextM203 = gpGlobals ? gpGlobals->curtime + insbot_m203_cooldown.GetFloat() : 0.0f;
+                        if (UseRealM203Reload())
+                        {
+                            // Full tactical cooldown is applied when M203_LOWER_SIGHT finishes.
+                            m_nextM203 = gpGlobals ? gpGlobals->curtime + 1.0f : 0.0f;
+                        }
+                        else
+                        {
+                            extern CfgVar insbot_m203_cooldown;
+                            m_nextM203 = gpGlobals ? gpGlobals->curtime + insbot_m203_cooldown.GetFloat() : 0.0f;
+                        }
                     }
                 }
                 else

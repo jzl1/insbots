@@ -72,6 +72,15 @@ int s_offset_m_hActiveWeapon = -1;
 int s_offset_m_iClip1 = -1;
 int s_offset_m_CollisionGroup = -1;
 int s_offset_m_hMyWeapons = -1;
+int s_offset_m_flNextPrimaryAttack = -1;
+int s_offset_m_flNextSecondaryAttack = -1;
+int s_offset_m_iIdleState = -1;
+int s_offset_m_iAmmoCount = -1;
+int s_offset_m_bLoaded = -1;
+int s_offset_m_bSightsUp = -1;
+int s_offset_m_flSightChangeTime = -1;
+int s_offset_m_bGrenadeLoaded = -1;
+int s_offset_m_iGrenades = -1;
 // ADS ground truth (int). Bit 0 of CINSPlayer::GetPlayerFlags() is driven by
 // SetIronsightsState(), so it tells us whether the sights are really up.
 // -1 means "unknown" (all non-Linux builds): the change-driven pulse still
@@ -293,6 +302,7 @@ CfgVar insbot_m203_min_range("m203_min_range", "500", "minimum safe distance (So
 CfgVar insbot_m203_max_range("m203_max_range", "3500", "maximum distance (Source units) to fire an M203 40mm grenade");
 CfgVar insbot_m203_cooldown("m203_cooldown", "15", "min seconds between a bot's M203 grenade shots");
 CfgVar insbot_rpg_cooldown("rpg_cooldown", "3.0", "min seconds between a bot's RPG-7 rocket shots");
+CfgVar insbot_launcher_real_reload("launcher_real_reload", "1", "use real engine reload sequences for RPG-7 and M203 (1=real reload, 0=legacy cooldown)");
 CfgVar insbot_m203_obj("m203_obj", "1", "allow grenadier bots to pre-clear contested objectives with M203 grenades (0=off)");
 CfgVar insbot_m203_obj_chance("m203_obj_chance", "0.4", "chance to shell a contested objective when in range (0..1)");
 
@@ -901,6 +911,52 @@ public:
                 int offset_clip = FindSendPropOffset(pClass->m_pTable, "m_iClip");
                 if (offset_clip >= 0 && s_offset_m_iClip1 == -1) s_offset_m_iClip1 = offset_clip;
 
+                const char *clsName = pClass->GetName();
+                if (strcmp(clsName, "CWeaponRPG7") == 0 ||
+                    strcmp(clsName, "CWeaponRPGBase") == 0 ||
+                    strcmp(clsName, "CWeaponLoadableBase") == 0 ||
+                    strcmp(clsName, "CWeaponM16M203") == 0 ||
+                    strcmp(clsName, "CWeaponRifleGrenadeBase") == 0 ||
+                    strcmp(clsName, "CWeaponINSBase") == 0 ||
+                    strcmp(clsName, "CBaseCombatWeapon") == 0)
+                {
+                    int off = FindSendPropOffset(pClass->m_pTable, "m_flNextPrimaryAttack");
+                    if (off >= 0 && s_offset_m_flNextPrimaryAttack == -1) s_offset_m_flNextPrimaryAttack = off;
+
+                    off = FindSendPropOffset(pClass->m_pTable, "m_flNextSecondaryAttack");
+                    if (off >= 0 && s_offset_m_flNextSecondaryAttack == -1) s_offset_m_flNextSecondaryAttack = off;
+
+                    off = FindSendPropOffset(pClass->m_pTable, "m_iIdleState");
+                    if (off >= 0 && s_offset_m_iIdleState == -1) s_offset_m_iIdleState = off;
+                }
+
+                if (strcmp(clsName, "CWeaponRPG7") == 0 ||
+                    strcmp(clsName, "CWeaponRPGBase") == 0 ||
+                    strcmp(clsName, "CWeaponLoadableBase") == 0)
+                {
+                    int off = FindSendPropOffset(pClass->m_pTable, "m_iAmmoCount");
+                    if (off >= 0 && s_offset_m_iAmmoCount == -1) s_offset_m_iAmmoCount = off;
+
+                    off = FindSendPropOffset(pClass->m_pTable, "m_bLoaded");
+                    if (off >= 0 && s_offset_m_bLoaded == -1) s_offset_m_bLoaded = off;
+                }
+
+                if (strcmp(clsName, "CWeaponM16M203") == 0 ||
+                    strcmp(clsName, "CWeaponRifleGrenadeBase") == 0)
+                {
+                    int off = FindSendPropOffset(pClass->m_pTable, "m_bSightsUp");
+                    if (off >= 0 && s_offset_m_bSightsUp == -1) s_offset_m_bSightsUp = off;
+
+                    off = FindSendPropOffset(pClass->m_pTable, "m_flSightChangeTime");
+                    if (off >= 0 && s_offset_m_flSightChangeTime == -1) s_offset_m_flSightChangeTime = off;
+
+                    off = FindSendPropOffset(pClass->m_pTable, "m_bGrenadeLoaded");
+                    if (off >= 0 && s_offset_m_bGrenadeLoaded == -1) s_offset_m_bGrenadeLoaded = off;
+
+                    off = FindSendPropOffset(pClass->m_pTable, "m_iGrenades");
+                    if (off >= 0 && s_offset_m_iGrenades == -1) s_offset_m_iGrenades = off;
+                }
+
                 if (strcmp(pClass->GetName(), "CPropVehicleDriveable") == 0 ||
                     strcmp(pClass->GetName(), "CPropVehicle") == 0)
                 {
@@ -966,6 +1022,33 @@ public:
             if (s_offset_m_iClip1 >= 0 && s_offset_m_iClip1 != INS_LINUX_M_I_CLIP)
                 Msg("[insbots] WARNING: Linux m_iClip SendProp=%d, audited=%d\n",
                     s_offset_m_iClip1, INS_LINUX_M_I_CLIP);
+            if (s_offset_m_flNextPrimaryAttack >= 0 && s_offset_m_flNextPrimaryAttack != INS_LINUX_M_FL_NEXT_PRIMARY_ATTACK)
+                Msg("[insbots] WARNING: Linux m_flNextPrimaryAttack SendProp=%d, audited=%d\n",
+                    s_offset_m_flNextPrimaryAttack, INS_LINUX_M_FL_NEXT_PRIMARY_ATTACK);
+            if (s_offset_m_flNextSecondaryAttack >= 0 && s_offset_m_flNextSecondaryAttack != INS_LINUX_M_FL_NEXT_SECONDARY_ATTACK)
+                Msg("[insbots] WARNING: Linux m_flNextSecondaryAttack SendProp=%d, audited=%d\n",
+                    s_offset_m_flNextSecondaryAttack, INS_LINUX_M_FL_NEXT_SECONDARY_ATTACK);
+            if (s_offset_m_iIdleState >= 0 && s_offset_m_iIdleState != INS_LINUX_M_I_IDLE_STATE)
+                Msg("[insbots] WARNING: Linux m_iIdleState SendProp=%d, audited=%d\n",
+                    s_offset_m_iIdleState, INS_LINUX_M_I_IDLE_STATE);
+            if (s_offset_m_iAmmoCount >= 0 && s_offset_m_iAmmoCount != INS_LINUX_M_I_AMMO_COUNT)
+                Msg("[insbots] WARNING: Linux m_iAmmoCount SendProp=%d, audited=%d\n",
+                    s_offset_m_iAmmoCount, INS_LINUX_M_I_AMMO_COUNT);
+            if (s_offset_m_bLoaded >= 0 && s_offset_m_bLoaded != INS_LINUX_M_B_LOADED)
+                Msg("[insbots] WARNING: Linux m_bLoaded SendProp=%d, audited=%d\n",
+                    s_offset_m_bLoaded, INS_LINUX_M_B_LOADED);
+            if (s_offset_m_bSightsUp >= 0 && s_offset_m_bSightsUp != INS_LINUX_M_B_SIGHTS_UP)
+                Msg("[insbots] WARNING: Linux m_bSightsUp SendProp=%d, audited=%d\n",
+                    s_offset_m_bSightsUp, INS_LINUX_M_B_SIGHTS_UP);
+            if (s_offset_m_flSightChangeTime >= 0 && s_offset_m_flSightChangeTime != INS_LINUX_M_FL_SIGHT_CHANGE_TIME)
+                Msg("[insbots] WARNING: Linux m_flSightChangeTime SendProp=%d, audited=%d\n",
+                    s_offset_m_flSightChangeTime, INS_LINUX_M_FL_SIGHT_CHANGE_TIME);
+            if (s_offset_m_bGrenadeLoaded >= 0 && s_offset_m_bGrenadeLoaded != INS_LINUX_M_B_GRENADE_LOADED)
+                Msg("[insbots] WARNING: Linux m_bGrenadeLoaded SendProp=%d, audited=%d\n",
+                    s_offset_m_bGrenadeLoaded, INS_LINUX_M_B_GRENADE_LOADED);
+            if (s_offset_m_iGrenades >= 0 && s_offset_m_iGrenades != INS_LINUX_M_I_GRENADES)
+                Msg("[insbots] WARNING: Linux m_iGrenades SendProp=%d, audited=%d\n",
+                    s_offset_m_iGrenades, INS_LINUX_M_I_GRENADES);
 
             s_offset_flNextAttack = INS_LINUX_M_FL_NEXT_ATTACK;
             s_offset_angEyeAngles0 = INS_LINUX_M_ANG_EYE_ANGLES_0;
@@ -974,12 +1057,26 @@ public:
             s_offset_m_hMyWeapons = INS_LINUX_M_H_MY_WEAPONS;
             s_offset_m_hActiveWeapon = INS_LINUX_M_H_ACTIVE_WEAPON;
             s_offset_m_iClip1 = INS_LINUX_M_I_CLIP;
+            s_offset_m_flNextPrimaryAttack = INS_LINUX_M_FL_NEXT_PRIMARY_ATTACK;
+            s_offset_m_flNextSecondaryAttack = INS_LINUX_M_FL_NEXT_SECONDARY_ATTACK;
+            s_offset_m_iIdleState = INS_LINUX_M_I_IDLE_STATE;
+            s_offset_m_iAmmoCount = INS_LINUX_M_I_AMMO_COUNT;
+            s_offset_m_bLoaded = INS_LINUX_M_B_LOADED;
+            s_offset_m_bSightsUp = INS_LINUX_M_B_SIGHTS_UP;
+            s_offset_m_flSightChangeTime = INS_LINUX_M_FL_SIGHT_CHANGE_TIME;
+            s_offset_m_bGrenadeLoaded = INS_LINUX_M_B_GRENADE_LOADED;
+            s_offset_m_iGrenades = INS_LINUX_M_I_GRENADES;
             s_offset_m_IronsightsState = INS_LINUX_M_PLAYER_FLAGS;
             Msg("[insbots] Linux offsets: buttons=0x%X next=0x%X eye=0x%X/0x%X collision=0x%X weapon=0x%X mywep=0x%X clip=0x%X\n",
                 INS_LINUX_M_NBUTTONS, s_offset_flNextAttack,
                 s_offset_angEyeAngles0, s_offset_angEyeAngles1,
                 s_offset_m_CollisionGroup, s_offset_m_hActiveWeapon,
                 s_offset_m_hMyWeapons, s_offset_m_iClip1);
+            Msg("[insbots] Linux launcher offsets: nextPri=0x%X nextSec=0x%X idle=0x%X ammo=0x%X loaded=0x%X sights=0x%X sightT=0x%X gLoaded=0x%X gren=0x%X\n",
+                s_offset_m_flNextPrimaryAttack, s_offset_m_flNextSecondaryAttack,
+                s_offset_m_iIdleState, s_offset_m_iAmmoCount, s_offset_m_bLoaded,
+                s_offset_m_bSightsUp, s_offset_m_flSightChangeTime,
+                s_offset_m_bGrenadeLoaded, s_offset_m_iGrenades);
             Msg("[insbots] Linux ADS state offset: playerflags=0x%X (bit0 = shouldered)\n", s_offset_m_IronsightsState);
             Msg("[insbots] Linux objective offsets: parent=0x%X order=0x%X owner=0x%X hidden=0x%X capture=0x%X\n",
                 INS_LINUX_OBJECTIVE_PARENT, INS_LINUX_OBJECTIVE_ORDER_ID,
@@ -999,6 +1096,11 @@ public:
             s_offset_m_IronsightsState = 0x0ACC;
             Msg("[insbots] Windows ADS state offset: playerflags=0x%X (bit0 = shouldered)\n",
                 s_offset_m_IronsightsState);
+            Msg("[insbots] Windows launcher offsets: nextPri=0x%X nextSec=0x%X idle=0x%X ammo=0x%X loaded=0x%X sights=0x%X sightT=0x%X gLoaded=0x%X gren=0x%X\n",
+                s_offset_m_flNextPrimaryAttack, s_offset_m_flNextSecondaryAttack,
+                s_offset_m_iIdleState, s_offset_m_iAmmoCount, s_offset_m_bLoaded,
+                s_offset_m_bSightsUp, s_offset_m_flSightChangeTime,
+                s_offset_m_bGrenadeLoaded, s_offset_m_iGrenades);
 #endif
             if (s_offset_m_CollisionGroup < 0)
                 Msg("[insbots] WARNING: m_CollisionGroup unavailable; spawn_nocollide will fail closed\n");
