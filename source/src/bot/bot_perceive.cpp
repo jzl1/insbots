@@ -33,6 +33,7 @@
 #include "bot_internal.h"
 #include "turret.h"
 #include "vehicle_target_math.h"
+#include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
@@ -87,6 +88,7 @@ void UpdateSmokeGrenades()
 
 void IntelReport(int team, int enemyIdx, const Vector &pos, float now)
 {
+    if (!DMCompat_TeamIntelAllowed()) return;
     if (team < 1 || team > 2 || enemyIdx < 1 || enemyIdx > 65) return;
     g_Intel[team].enemy[enemyIdx].pos = pos;
     g_Intel[team].enemy[enemyIdx].time = now;
@@ -95,6 +97,7 @@ void IntelReport(int team, int enemyIdx, const Vector &pos, float now)
 
 bool IntelEnemyIsLive(int team, int enemyIdx)
 {
+    if (!DMCompat_TeamIntelAllowed()) return false;
     if (team < 1 || team > 2 || enemyIdx < 1 || enemyIdx > 65
         || !engine || !playerinfomanager)
         return false;
@@ -110,6 +113,7 @@ bool IntelEnemyIsLive(int team, int enemyIdx)
 int IntelFreshest(int team, float now, float maxAge, const Vector &listenerPos,
                          float maxRange, Vector &outPos)
 {
+    if (!DMCompat_TeamIntelAllowed()) return 0;
     if (team < 1 || team > 2) return 0;
     int best = 0; float bestT = -1;
     for (int i = 1; i <= 65; i++)
@@ -444,6 +448,7 @@ bool LineGoesThroughSmoke(const Vector &from, const Vector &to)
 
 bool CInsBot::IsTeammateInLineOfFire(const Vector &from, const Vector &to) const
 {
+    if (DMCompat_IsFFA()) return false;
     Ray_t ray;
     ray.Init(from, to);
     CTraceFilterSkipSelf filter(EdictHandleEntity(m_edict));
@@ -597,8 +602,8 @@ bool CInsBot::ValidEnemy(int idx) const
     if (!pi || !pi->IsConnected() || !pi->IsPlayer()) return false;
     if (pi->IsDead() || pi->IsObserver() || pi->IsHLTV()) return false;
     int t = pi->GetTeamIndex();
-    if (t <= 0 || t >= 3) return false;                 // must be a play team
-    if (t == m_info->GetTeamIndex()) return false;      // not a teammate
+    int selfIdx = engine->IndexOfEdict(m_edict);
+    if (!DMCompat_IsHostile(selfIdx, m_info->GetTeamIndex(), idx, t)) return false;
     if (pi->GetHealth() <= 0) return false;
 
     // reject entities sitting at/near the world origin - these are fake clients
@@ -630,6 +635,7 @@ int CInsBot::FindEnemy()
 
     int best = 0;
     float bestDist = maxRange * maxRange;
+    float bestScore = 3.4e38f;
 
     for (int i = 1; i <= gpGlobals->maxClients; i++)
     {
@@ -641,13 +647,17 @@ int CInsBot::FindEnemy()
         Vector chest = pos; chest.z += 45.0f;
         Vector d = chest - myEye;
         float distSq = d.x * d.x + d.y * d.y + d.z * d.z;
-        
+        if (distSq > bestDist) continue;
+
         float scoreDistSq = distSq;
         if (i == m_enemyIndex) {
             scoreDistSq *= 0.64f; // Give current target a 20% distance advantage (0.8^2)
         }
-        
-        if (scoreDistSq > bestDist) continue;
+        // Deprioritize spawn-protected enemies so any unprotected visible enemy
+        // always wins target selection; a lone protected enemy can still be tracked.
+        scoreDistSq = DM_ApplySpawnProtectionScorePenalty(scoreDistSq, DMCompat_IsSpawnProtected(i));
+
+        if (scoreDistSq > bestScore) continue;
 
         // FOV check (skip if we already have this enemy locked)
         if (i != m_enemyIndex)
@@ -674,11 +684,13 @@ int CInsBot::FindEnemy()
         }
         if (smokeBlocked) continue;
 
-        // seen: report to team radio and remember
+        // seen: report to team radio (disabled in FFA) and feed DM combat hotspots
         float now = gpGlobals ? gpGlobals->curtime : 0.0f;
         IntelReport(myTeam, i, pos, now);
+        if (DMCompat_IsActive())
+            DMCompat_RecordHotspot(pos, now);
 
-        bestDist = scoreDistSq;
+        bestScore = scoreDistSq;
         best = i;
     }
 
@@ -781,12 +793,12 @@ bool CInsBot::ValidVehicleEnemy(int idx) const
     // The one live-driver fact that still matters: never shoot into a hull with
     // a teammate sitting inside it.
     int driverTeam = g_Turrets.VehicleDriverTeam(idx);
-    bool friendlyAboard = (driverTeam > 0
-                           && driverTeam == m_info->GetTeamIndex());
+    bool friendlyAboard = !DMCompat_IsFFA()
+                       && (driverTeam > 0 && driverTeam == m_info->GetTeamIndex());
 
     // InsVehicleEngageable is the HOST-TESTED rule; this call is what makes it
     // load-bearing rather than documentation.
-    if (!InsVehicleEngageable(ownerTeam, m_info->GetTeamIndex(), friendlyAboard))
+    if (!DMCompat_IsFFA() && !InsVehicleEngageable(ownerTeam, m_info->GetTeamIndex(), friendlyAboard))
         return false;
 
     // Reject a hull sitting at/near the world origin, the same "ghost" guard

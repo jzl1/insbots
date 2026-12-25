@@ -33,6 +33,7 @@
 #include "turret.h"
 #include "vehicle_target_math.h"
 #include "sniper_overwatch.h"
+#include "dm_compat.h"
 
 extern IVEngineServer       *engine;
 extern IEngineTrace         *enginetrace;
@@ -309,7 +310,7 @@ void CInsBot::ThinkDeadReset(float now)
     m_objGoal = -1;
     m_haveAdvanceTarget = false; m_advanceTargetRefresh = 0.0f;
     // fresh loadout next life
-    m_onSidearm = false; m_sidearmTemporary = false; m_reloadingClass = -1; memset(m_reloadMags, 0, sizeof(m_reloadMags)); memset(m_roundsFired, 0, sizeof(m_roundsFired)); m_fireAccum = 0.0f; m_lastEngineClip = -1;
+    m_onSidearm = false; m_sidearmTemporary = false; m_reloadingClass = -1; memset(m_reloadMags, 0, sizeof(m_reloadMags)); memset(m_roundsFired, 0, sizeof(m_roundsFired)); m_fireAccum = 0.0f; m_lastEngineClip = -1; m_lastActiveWepIndex = 0;
     m_reloadUntil = 0; m_launcherPostFireUntil = 0; m_rpgSpeedDumpUntil = 0; m_rpgSpeedDumpEntIndex = 0; m_nadeState = 0; m_nadeKind = 0; m_m203State = 0; m_m203Pulse = false; m_m203ActionNextPulse = 0.0f; m_m203FiredShot = false; m_rpgReloading = false; m_rpgReloadPulseAt = 0.0f; m_rpgReloadDeadline = 0.0f; m_nextM203 = 0.0f; m_nextRpg = 0.0f; m_nextGrenade = 0.0f; m_nextSmoke = 0.0f; m_firing = false;
     if (m_squadLeaderIndex > 0) g_Bots.StashPendingRespawn(this); // preserve fireteam identity across respawn
     // Reset transient squad order on death — respawn should start in FOLLOW mode
@@ -347,11 +348,45 @@ void CInsBot::ThinkDeadReset(float now)
     RollCustomizationForLife();
 }
 
+void CInsBot::OnDMKillRefill()
+{
+    const WeaponProfile *wp = (const WeaponProfile *)m_wp;
+    int cls = wp ? CombatClassForWeapon(wp) : 0;
+    if (cls >= 0 && cls < INSBOT_COMBAT_CLASS_COUNT)
+        m_roundsFired[cls] = 0;
+    m_fireAccum = 0.0f;
+    // Allow immediate clip sync on the next frame without triggering a reload
+    if (m_reloadUntil > 0.0f && m_reloadingClass == cls)
+    {
+        m_reloadUntil = 0.0f;
+        m_reloadingClass = -1;
+    }
+}
+
 // Held-weapon profile resolution, engine clip synchronisation, and the
 // damage callouts. Grouped because they all read the bot's live weapon state
 // and must run before any combat or movement decision.
 void CInsBot::ThinkWeaponAndAmmo(float now)
 {
+    // Detect active weapon entity swaps immediately (e.g. ins_dm equipping a
+    // weighted random DM weapon one frame after spawn) so m_wp & CombatProfile
+    // update on frame 1 instead of waiting up to 0.5s.
+    if (s_offset_m_hActiveWeapon >= 0 && m_edict)
+    {
+        IServerUnknown *pUnkPre = m_edict->GetUnknown();
+        void *pBasePre = pUnkPre ? pUnkPre->GetBaseEntity() : 0;
+        if (pBasePre)
+        {
+            int curWepIdx = (*(int *)((char *)pBasePre + s_offset_m_hActiveWeapon)) & 0xFFF;
+            if (curWepIdx > 0 && curWepIdx < 2048 && curWepIdx != m_lastActiveWepIndex)
+            {
+                m_lastActiveWepIndex = curWepIdx;
+                m_wpNextCheck = 0.0f;
+                m_lastEngineClip = -1;
+            }
+        }
+    }
+
     // ---- resolve the held weapon's profile (re-read name ~2 Hz) ----
     if (now >= m_wpNextCheck || !m_wp)
     {
@@ -445,6 +480,18 @@ void CInsBot::ThinkWeaponAndAmmo(float now)
                                     // can invalidate a newly launched projectile.
                                     if (!(wp->flags & WF_LAUNCHER) && m_m203State == 0 && !IsM203SightsUp())
                                     {
+                                        // If ins_dm refilled our clip externally (e.g. refill_on_kill)
+                                        // while not reloading, sync m_roundsFired down instead of
+                                        // overwriting the refilled magazine.
+                                        if (DMCompat_ShouldSyncKillRefill() && now >= m_reloadUntil
+                                            && m_lastEngineClip >= 0 && clip > m_lastEngineClip)
+                                        {
+                                            int refilledFired = wp->mag - clip;
+                                            if (refilledFired < 0) refilledFired = 0;
+                                            if (refilledFired < m_roundsFired[reserveClass])
+                                                m_roundsFired[reserveClass] = refilledFired;
+                                        }
+
                                         int desiredClip = wp->mag - m_roundsFired[reserveClass];
                                         if (desiredClip < 0) desiredClip = 0;
 
@@ -556,7 +603,8 @@ void CInsBot::ThinkAlive()
         if (pos.x * pos.x + pos.y * pos.y + pos.z * pos.z < 1.0f)
             return;                      // not positioned yet - retry next frame
 
-        g_Objectives.NoteSpawn(m_info->GetTeamIndex(), pos);
+        if (!DMCompat_IsActive())
+            g_Objectives.NoteSpawn(m_info->GetTeamIndex(), pos);
         m_notedSpawn = true;
         m_objGoal = -1;
                 m_haveAdvanceTarget = false; m_advanceTargetRefresh = 0.0f;
@@ -596,7 +644,8 @@ void CInsBot::ThinkAlive()
             // Removed givecurrentammo here too
             helpers->ClientCommand(m_edict, "creinforce");
         }
-        BeginSpawnNoCollide(pos);
+        if (!DMCompat_IsFFA())
+            BeginSpawnNoCollide(pos);
     }
 
     m_haveNavDest = false;   // set true by movement code below if a dest is chosen
@@ -611,9 +660,11 @@ void CInsBot::ThinkAlive()
     // round opens. A proven body-recovery obligation is preserved and its
     // active-time counters pause because UpdateBodyNoCollide is not run here.
     bool manualFreeze = insbot_freeze.GetBool() && !g_ForceGotoActive;
-    UpdateSpawnNoCollide(pos, !g_RoundFrozen && !manualFreeze);
-    if (g_RoundFrozen || manualFreeze)
+    bool dmIntermission = DMCompat_ShouldHoldForIntermission();
+    UpdateSpawnNoCollide(pos, !g_RoundFrozen && !manualFreeze && !dmIntermission);
+    if (g_RoundFrozen || manualFreeze || dmIntermission)
     {
+        m_firing = false;
         m_stuckSince = 0.0f;
         m_stuckStage = 0;
         if (!m_bodyNoCollideActive && !m_bodyNoCollideEscalating)
@@ -853,7 +904,8 @@ void CInsBot::ThinkAlive()
     // Capture-detail flag hoisted above the combat block so the combat
     // movement branch below can decide objective-first vs fight-first.
     int  myTeamEarly = m_info ? m_info->GetTeamIndex() : 0;
-    bool captureCommitted = insbot_objectives.GetBool() && g_Objectives.IsReady()
+    bool captureCommitted = DMCompat_ObjectivesAllowed(insbot_objectives.GetBool())
+                         && g_Objectives.IsReady()
                          && g_Objectives.HasHostileOrNeutral(myTeamEarly)
                          && g_Bots.IsCaptureCommitment(this, myTeamEarly);
     // A capture-detail bot is a stationary guaranteed body for its assigned
@@ -1136,6 +1188,10 @@ void CInsBot::ThinkAlive()
         bool aimed = (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f);
         bool reactionDone = (now - m_enemySeenTime) >= combatReaction;
         bool inWeaponRange = (combatEngageRange > 0.0f && dist <= combatEngageRange);
+        // Hold fire while the target still has ins_dm spawn protection; bot
+        // continues tracking/positioning until protection expires or target shoots.
+        bool targetProtected = (!suppressCombat && m_enemyIndex && DMCompat_IsSpawnProtected(m_enemyIndex));
+        bool dmExplosivesOk = DMCompat_ExplosivesAllowed();
 
         // ---- Reversible Sidearm Fallback (H-1 & N-4) ----
         if (m_onSidearm && m_sidearmTemporary && m_reloadUntil <= now)
@@ -1163,7 +1219,7 @@ void CInsBot::ThinkAlive()
         // Only consider a grenade for a FAR enemy, once per cooldown window, and
         // even then only with a low probability - so bots shoot by default and
         // only occasionally lob a grenade to flush a distant/hiding target.
-        if (m_nadeState == 0 && m_m203State == 0 && CanM203Fire() && insbot_m203.GetBool() && now >= m_nextM203
+        if (dmExplosivesOk && !targetProtected && m_nadeState == 0 && m_m203State == 0 && CanM203Fire() && insbot_m203.GetBool() && now >= m_nextM203
             && dist >= insbot_m203_min_range.GetFloat() && dist <= insbot_m203_max_range.GetFloat()
             && reactionDone && losNow && !m_firing && m_reloadUntil <= now)
         {
@@ -1174,7 +1230,7 @@ void CInsBot::ThinkAlive()
                 StartM203(now, gt);
             }
         }
-        else if (m_nadeState == 0 && m_m203State == 0 && insbot_grenades.GetBool() && now >= m_nextGrenade && HasWeapon(GrenadeName())
+        else if (dmExplosivesOk && !targetProtected && m_nadeState == 0 && m_m203State == 0 && insbot_grenades.GetBool() && now >= m_nextGrenade && HasWeapon(GrenadeName())
             && dist >= insbot_grenade_min_range.GetFloat() && reactionDone
             && losNow && aimed && !m_firing && m_reloadUntil <= now)
         {
@@ -1232,8 +1288,9 @@ void CInsBot::ThinkAlive()
                     float muzzlePitchError = wantPitch - (view.x - m_recoilRise);
                     bool sprayAimed = (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f
                                        && muzzlePitchError < 18.0f && muzzlePitchError > -18.0f);
-                    bool canFireRPG = fireLosNow && inWeaponRange && aimed && sprayAimed 
-                                   && reactionDone && teamClear && IsRpgReadyToFire(now);
+                    bool canFireRPG = fireLosNow && inWeaponRange && aimed && sprayAimed
+                                   && reactionDone && teamClear && IsRpgReadyToFire(now)
+                                   && !targetProtected && dmExplosivesOk;
 
                     if (canFireRPG)
                     {
@@ -1299,8 +1356,8 @@ void CInsBot::ThinkAlive()
                 // so the native burst machinery suppresses the marked point through
                 // the normal pipeline (rounds counted, reloads happen).
                 bool suppress = m_suppressFire || suppressCombat;
-                bool canStartFire   = (fireLosNow || suppress) && (inWeaponRange || suppress) && aimed && sprayAimed && (reactionDone || suppress) && (m_reloadUntil <= now) && hasAmmo && ironsightsReady && teamClear;
-                bool canSustainFire = (fireLosNow || suppress) && (inWeaponRange || suppress) && sprayAimed && (m_reloadUntil <= now) && hasAmmo && ironsightsReady && teamClear;
+                bool canStartFire   = (fireLosNow || suppress) && (inWeaponRange || suppress) && aimed && sprayAimed && (reactionDone || suppress) && (m_reloadUntil <= now) && hasAmmo && ironsightsReady && teamClear && !targetProtected;
+                bool canSustainFire = (fireLosNow || suppress) && (inWeaponRange || suppress) && sprayAimed && (m_reloadUntil <= now) && hasAmmo && ironsightsReady && teamClear && !targetProtected;
 
                 if (!m_firing && canStartFire && now >= m_fireStateEnd)
                 {
@@ -2024,7 +2081,7 @@ void CInsBot::ThinkAlive()
                    m_name);
         }
 
-        bool useObj = !investigating && insbot_objectives.GetBool() && g_Objectives.IsReady();
+        bool useObj = !investigating && DMCompat_ObjectivesAllowed(insbot_objectives.GetBool()) && g_Objectives.IsReady();
         if (investigating)
         {
             /* movement already set above */
@@ -2392,10 +2449,20 @@ void CInsBot::ThinkAlive()
         }
         else if (g_NavMesh.IsLoaded())
         {
-            // no objectives: wander the mesh
+            // no objectives (or DM mode): wander the mesh / hunt combat hotspots
             if (m_goalArea < 0 || (m_pathLen > 0 && m_pathCursor >= m_pathLen))
             {
-                m_goalArea = g_NavMesh.RandomArea();
+                if (DMCompat_IsActive())
+                {
+                    int startArea = CurrentArea(pos);
+                    if (startArea < 0) startArea = g_NavMesh.FindArea(pos);
+                    if (startArea < 0) startArea = g_NavMesh.FindNearestArea(pos);
+                    m_goalArea = DMCompat_PickRoamArea(pos, startArea, m_ordinal, now);
+                }
+                else
+                {
+                    m_goalArea = g_NavMesh.RandomArea();
+                }
             }
             const NavAreaData *ga = g_NavMesh.Area(m_goalArea);
             if (ga) MoveToward(ga->center, fwd, side, buttons, view);

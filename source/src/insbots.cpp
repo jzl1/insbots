@@ -34,6 +34,7 @@
 #include "igameevents.h"
 #include "linux_offsets.h"
 #include "round_freeze.h"
+#include "dm_compat.h"
 
 // Defined in turret.cpp; insbots.cpp reads it to drive the freeze window.
 extern CfgVar insbot_turret_freeze_fallback;
@@ -227,6 +228,8 @@ CfgVar insbot_teamwork("teamwork", "1", "spread across objectives + support team
 CfgVar insbot_intel_time("intel_time", "8", "seconds a shared sighting stays actionable");
 CfgVar insbot_intel_range("intel_range", "3000", "max units from a shared sighting a bot will investigate (0=unlimited)");
 CfgVar insbot_aggression("aggression", "0.5", "0=defend own objectives .. 1=attack enemy");
+CfgVar insbot_dm_mode("dm_mode", "auto", "Deathmatch compatibility mode: auto (sync ins_dm), 0/off, 1/tdm, 2/ffa");
+CfgVar insbot_dm_squads("dm_squads", "1", "Allow human squad orders during TDM (1=on, 0=off; always disabled in FFA)");
 // Automatic class filling. Quotas are per faction; zero preserves the normal
 // class rotation. Names that do not exist on a faction are skipped.
 CfgVar insbot_class_priority("class_priority", "rifleman,rpg,support,sniper,marksman,engineer,sapper,sergeant,militant,grenadier", "comma-separated automatic class fill order");
@@ -707,6 +710,12 @@ if (!_stricmp(sub, "coverocc")) { Cmd_CoverOcc(); return; }
     }
     if (!_stricmp(sub, "squad") || !_stricmp(sub, "squad_cmd"))
     {
+        if (!DMCompat_SquadsAllowed())
+        {
+            Msg("[insbots] Squad orders are disabled in current DM mode (%s)\n",
+                DMCompat_IsFFA() ? "FFA" : "TDM dm_squads=0");
+            return;
+        }
         if (argc < 4)
         {
             Msg("[insbots] usage: insbot squad <leader_client_id> <order_id> (1=follow, 2=hold, 3=backup, 4=suppress, 5=moveto, 0=dismiss)\n");
@@ -1129,6 +1138,7 @@ public:
             bool resetOk = gameevents->AddListener(this, "round_reset", true);
             bool openOk = gameevents->AddListener(this, "round_unfrozen", true);
             bool endOk = gameevents->AddListener(this, "round_end", true);
+            gameevents->AddListener(this, "player_death", true);
             s_bRoundFreezeEventsReady = resetOk && openOk;
             if (!s_bRoundFreezeEventsReady)
             {
@@ -1177,6 +1187,37 @@ public:
         if (!name) return;
 
         float now = gpGlobals ? gpGlobals->curtime : 0.0f;
+
+        if (!strcmp(name, "player_death"))
+        {
+            if (DMCompat_IsActive() && engine && playerinfomanager && gpGlobals)
+            {
+                int victimUid = event->GetInt("userid");
+                int attackerUid = event->GetInt("attacker");
+                int maxClients = gpGlobals->maxClients;
+                if (maxClients > 64) maxClients = 64;
+                for (int ci = 1; ci <= maxClients; ci++)
+                {
+                    edict_t *pe = engine->PEntityOfEntIndex(ci);
+                    if (!pe || pe->IsFree()) continue;
+                    IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(pe);
+                    if (!pi || !pi->IsConnected()) continue;
+                    int uid = pi->GetUserID();
+                    if (victimUid > 0 && uid == victimUid)
+                    {
+                        DMCompat_RecordHotspot(pi->GetAbsOrigin(), now);
+                    }
+                    if (attackerUid > 0 && attackerUid != victimUid && uid == attackerUid
+                        && DMCompat_ShouldSyncKillRefill())
+                    {
+                        CInsBot *attackerBot = g_Bots.FindByEdict(pe);
+                        if (attackerBot)
+                            attackerBot->OnDMKillRefill();
+                    }
+                }
+            }
+            return;
+        }
 
         if (!strcmp(name, "round_end"))
             g_RoundFrozen = true;
@@ -1248,6 +1289,7 @@ public:
         g_RoundFreezeBitObservable = false;
         g_RoundFreezeTime = true;
         g_Bots.LevelInit(pMapName);
+        DMCompat_OnLevelInit();
         g_Objectives.Reset();
         {
             char gd[256]; engine->GetGameDir(gd, sizeof(gd));
@@ -1280,6 +1322,8 @@ public:
     {
         InsProf_SetEnabled(insbot_profile.GetBool());
         InsProf_FrameBegin();
+        if (gpGlobals)
+            DMCompat_FrameSync(gpGlobals->maxClients);
         if (simulating && gpGlobals)
         {
             INSPROF_SCOPE(INSPROF_SMOKE);
@@ -1450,6 +1494,7 @@ public:
         // survive one.
         g_Turrets.RemoveAll();
         TurretOverridesClear();
+        DMCompat_OnLevelShutdown();
         g_Bots.LevelShutdown();
     }
 

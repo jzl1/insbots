@@ -30,6 +30,7 @@
 #include "nav.h"
 #include "objective.h"
 #include "bot_internal.h"
+#include "dm_compat.h"
 #include "turret.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
@@ -449,7 +450,7 @@ bool CInsBot::ClearBehind(float moveYaw, float minGap) const
     if (!WorldClear(from, to)) return false;
 
     int myTeam = m_info->GetTeamIndex();
-    for (int i = 0; i < 64; i++)
+    for (int i = 0; i < 64 && !DMCompat_IsFFA(); i++)
     {
         CInsBot *other = &g_Bots.m_bots[i];
         if (!other->m_inUse || other == this || !other->m_info || other->m_info->IsDead())
@@ -473,7 +474,7 @@ bool CInsBot::ClearBehind(float moveYaw, float minGap) const
 // forming, the bot ahead must never walk backward into the person behind it.
 bool CInsBot::TeammateBehind(float yawDeg, float range, float lateralRange) const
 {
-    if (!m_info) return false;
+    if (!m_info || DMCompat_IsFFA()) return false;
     Vector pos = m_info->GetAbsOrigin();
     float yr = yawDeg * (3.14159265f / 180.0f);
     Vector fwd(cosf(yr), sinf(yr), 0);
@@ -502,7 +503,7 @@ bool CInsBot::TeammateBehind(float yawDeg, float range, float lateralRange) cons
 // (m_moveTarget), which sits below the bot's feet.
 bool CInsBot::TeammateAtLanding() const
 {
-    if (!m_info || !m_hasMoveTarget) return false;
+    if (!m_info || !m_hasMoveTarget || DMCompat_IsFFA()) return false;
     int myTeam = m_info->GetTeamIndex();
     for (int i = 0; i < 64; i++)
     {

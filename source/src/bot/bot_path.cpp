@@ -33,6 +33,7 @@
 #include "objective.h"
 #include "profile.h"
 #include "bot_internal.h"
+#include "dm_compat.h"
 #include "turret.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
@@ -483,6 +484,7 @@ void CInsBot::RefreshRouteRank()
 
 bool CInsBot::TeammateBlockingPath(const Vector &pos, int toArea) const
 {
+    if (DMCompat_IsFFA()) return false;
     const NavAreaData *to = g_NavMesh.Area(toArea);
     if (!to || !engine || !playerinfomanager || !gpGlobals) return false;
 

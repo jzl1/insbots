@@ -27,6 +27,7 @@
 #include "profile.h"
 #include "linux_offsets.h"
 #include "bot_internal.h"
+#include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
@@ -76,6 +77,11 @@ void CInsBot::ClearSquadAssignment()
 
 void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons, QAngle &view)
 {
+    if (!DMCompat_SquadsAllowed())
+    {
+        ClearSquadAssignment();
+        return;
+    }
     if (m_squadLeaderIndex <= 0) return;
 
     edict_t *le = engine->PEntityOfEntIndex(m_squadLeaderIndex);

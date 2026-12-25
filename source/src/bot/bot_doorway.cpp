@@ -31,6 +31,7 @@
 #include "objective.h"
 #include "profile.h"
 #include "bot_internal.h"
+#include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
@@ -345,7 +346,7 @@ bool CInsBot::VerifyDoorwayHullClearance(DoorwayRunwayState &runway)
 
 bool CInsBot::TeammateInDoorwayCorridor(const DoorwayRunwayState &runway, int mySlot) const
 {
-    if (!runway.active || !m_info) return false;
+    if (!runway.active || !m_info || DMCompat_IsFFA()) return false;
     Vector pos = m_info->GetAbsOrigin();
     Vector toMe = pos - runway.center;
     float myAlongNormal = toMe.x * runway.normal.x + toMe.y * runway.normal.y;

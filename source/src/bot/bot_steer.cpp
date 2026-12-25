@@ -31,6 +31,7 @@
 #include "objective.h"
 #include "bot_internal.h"
 #include "vehicle_steer_math.h"
+#include "dm_compat.h"
 #include "turret.h"     // g_Turrets vehicle index, IsDriveableClass
 #include "profile.h"    // INSPROF_VEHICLE bucket for the new probe
 
@@ -817,20 +818,19 @@ static void BuildSteerSkipSet( CInsBot *bot, CTraceFilterSteerObstacles &filter 
     // exactly: self + same-team players + any-team seated riders are skipped;
     // an enemy on foot stays solid.
     //
-    // Buckets are keyed by team index (0 = unassigned, 1, 2). ALL buckets are
-    // rebuilt in the same pass: bots of both teams call into this function
-    // interleaved within one frame, so a single "current team" cache would
-    // miss and rebuild on nearly every call.
+    // Buckets 0..2 are keyed by team index (0 = unassigned, 1, 2); bucket 3
+    // holds seated vehicle riders only (used in FFA where no player on foot is
+    // a teammate). ALL buckets are rebuilt in the same pass.
     static int            s_classFrame = -1;
-    static int            s_classCount[3] = { 0, 0, 0 };
-    static IHandleEntity *s_classSkip[3][66];
+    static int            s_classCount[4] = { 0, 0, 0, 0 };
+    static IHandleEntity *s_classSkip[4][66];
 
     int myTeam = bot->m_info ? bot->m_info->GetTeamIndex() : 0;
     int frame = gpGlobals ? gpGlobals->framecount : -1;
     if (frame != s_classFrame)
     {
         s_classFrame = frame;
-        s_classCount[0] = s_classCount[1] = s_classCount[2] = 0;
+        s_classCount[0] = s_classCount[1] = s_classCount[2] = s_classCount[3] = 0;
 
         int maxClients = gpGlobals ? gpGlobals->maxClients : 32;
         if (maxClients > 66) maxClients = 66;
@@ -842,12 +842,12 @@ static void BuildSteerSkipSet( CInsBot *bot, CTraceFilterSteerObstacles &filter 
             IServerUnknown *unk = e->GetUnknown();
             if (!unk) continue;
 
-            // Seated riders are skipped by every team: the vehicle hull, not
-            // the rider, is what steering should react to.
+            // Seated riders are skipped by every team (and in FFA): the vehicle
+            // hull, not the rider, is what steering should react to.
             ICollideable *col = unk->GetCollideable();
             if (col && col->GetCollisionGroup() == COLLISION_GROUP_IN_VEHICLE)
             {
-                for (int t = 0; t < 3; t++)
+                for (int t = 0; t < 4; t++)
                     if (s_classCount[t] < 66)
                         s_classSkip[t][s_classCount[t]++] = (IHandleEntity *)unk;
                 continue;
@@ -863,7 +863,7 @@ static void BuildSteerSkipSet( CInsBot *bot, CTraceFilterSteerObstacles &filter 
         }
     }
 
-    int bucket = (myTeam >= 0 && myTeam <= 2) ? myTeam : 0;
+    int bucket = DMCompat_IsFFA() ? 3 : ((myTeam >= 0 && myTeam <= 2) ? myTeam : 0);
     for (int i = 0; i < s_classCount[bucket]; i++)
         filter.Add( s_classSkip[bucket][i] );
 }
@@ -1291,6 +1291,13 @@ bool CInsBot::UpdateCrowdTransitGrace(const Vector &pos, float now)
     // Dense groups need collision grace even between named portals. A stacked
     // spawn or a column compressing toward the next choke otherwise spends the
     // whole approach shoving hulls instead of making forward progress.
+    // In FFA there are no teammates to group-transit with.
+    if (DMCompat_IsFFA())
+    {
+        EndCrowdTransitGrace();
+        return false;
+    }
+
     int nearbyCrowd = 1;
     for (int i = 0; i < 64; i++)
     {
@@ -1999,7 +2006,7 @@ void CInsBot::ApplyCrowdSteeringClassic(float moveYaw, float viewYaw, float &fwd
     // Collision grace already removes the only reason for the legacy
     // single-file queue: teammate hulls cannot block the passage. Let the
     // crowd flow at path speed instead of staging it hundreds of units back.
-    if (m_spawnNoCollideActive || HasBodyNoCollide() || m_crowdTransitGraceActive)
+    if (m_spawnNoCollideActive || HasBodyNoCollide() || m_crowdTransitGraceActive || DMCompat_IsFFA())
         return;
 
     int myTeam = m_info->GetTeamIndex();
@@ -2431,7 +2438,7 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
     // 600u (not 400u) lets a column recognize itself while still spread across
     // a large spawn room, before the bots arrive side-by-side at the doorway.
     bool nearTeammate = false;
-    for (int i = 0; i < 64 && !nearTeammate; i++)
+    for (int i = 0; i < 64 && !nearTeammate && !DMCompat_IsFFA(); i++)
     {
         const CInsBot *other = &g_Bots.m_bots[i];
         if (!other->m_inUse || other == this || !other->m_info || other->m_info->IsDead())

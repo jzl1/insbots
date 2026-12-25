@@ -32,6 +32,7 @@
 #include "nav.h"
 #include "objective.h"
 #include "bot_internal.h"
+#include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
@@ -369,6 +370,7 @@ bool CInsBot::SpawnHullOverlapsPlayer(const Vector &pos) const
 
 void CInsBot::BeginSpawnNoCollide(const Vector &pos)
 {
+    if (DMCompat_IsFFA()) return;
     if (!insbot_spawn_nocollide.GetBool() || s_offset_m_CollisionGroup < 0
         || !m_edict || m_edict->IsFree() || HasBodyNoCollide())
         return;
@@ -557,6 +559,7 @@ bool CInsBot::FindBodyBlocker(const Vector &pos, const Vector &target,
     delta.x /= len;
     delta.y /= len;
 
+    if (DMCompat_IsFFA()) return false;
     // A short full-hull sweep proves that a player body, rather than nearby
     // geometry or a player behind a wall, is the first obstruction.
     Vector end = pos + delta * 48.0f;
@@ -607,6 +610,8 @@ bool CInsBot::BeginBodyNoCollide(const Vector &pos, const Vector &target,
                                  bool doorwayRecovery, float duration,
                                  bool ladderRecovery, int confirmedBlocker)
 {
+    if (DMCompat_IsFFA() && !ladderRecovery)
+        return false;
     if (duration < 0.0f || m_bodyNoCollideActive || m_bodyNoCollideEscalating
         || (!ladderRecovery && (m_traversingLadder || m_ladderClimbing))
         || (!ladderRecovery && !doorwayRecovery && m_pathResult == BOT_PATH_UNREACHABLE

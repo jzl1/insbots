@@ -26,6 +26,7 @@
 #include "voice.h"
 #include "linux_offsets.h"
 #include "bot_internal.h"
+#include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
@@ -292,6 +293,7 @@ bool CInsBot::HasWeapon(const char *weaponClass) const
 
 void CInsBot::MaybeSmokeEnemyGroup(float now, int myTeam)
 {
+    if (!DMCompat_TeamIntelAllowed()) return;
     if (!insbot_smoke.GetBool() || !insbot_smoke_group.GetBool()) return;
     if (!HasWeapon(insbot_smoke_weapon.GetString())) return;
     if (m_nadeState != 0) return;                       // already throwing something
@@ -365,6 +367,7 @@ void CInsBot::MaybeSmokeEnemyGroup(float now, int myTeam)
 
 void CInsBot::MaybeSmokeObjective(float now, const ObjPoint *op, float dist, int myTeam)
 {
+    if (DMCompat_IsActive()) return;
     if (!op) return;
     if (op->isEnclosed) return; // Indoor / basement objective: skip high-arc smoke throw
     if (!insbot_smoke.GetBool()) return;
@@ -716,7 +719,7 @@ void CInsBot::StartM203(float now, const Vector &target)
         return; // out of range or blocked
 
     // Friendly Teammate Blast-Zone Check: ensure no friendly teammate is within 320u of target
-    if (playerinfomanager && engine && gpGlobals)
+    if (!DMCompat_IsFFA() && playerinfomanager && engine && gpGlobals)
     {
         int myTeam = m_info->GetTeamIndex();
         for (int i = 1; i <= gpGlobals->maxClients; i++)
@@ -1062,6 +1065,7 @@ void CInsBot::UpdateM203(float now, int &buttons, QAngle &view)
 
 void CInsBot::MaybeM203Objective(float now, const ObjPoint *op, float dist, int myTeam)
 {
+    if (DMCompat_IsActive() || !DMCompat_ExplosivesAllowed()) return;
     if (!op) return;
     if (op->isEnclosed) return; // Indoor / basement objective: skip high-arc artillery
     if (!insbot_m203.GetBool() || !insbot_m203_obj.GetBool()) return;

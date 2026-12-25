@@ -253,6 +253,9 @@ public:
     float           GetAvoidUntil() const { return m_avoidUntil; }
     bool            IsAvoiding(int obj, float now) const { return m_avoidObj == obj && now < m_avoidUntil; }
     int             CurrentArea(const Vector &pos) const; // per-frame cached FindArea
+    void            OnDMKillRefill();
+    void            ResetDMObjectiveState() { m_captureObj = -1; m_objGoal = -1; m_haveHoldSpot = false; if (m_haveSniperSpot) ClearSniperPerchState(); }
+    bool            HasSquadLeader() const { return m_squadLeaderIndex > 0; }
 
 private:
     friend class CBotRoster;
@@ -547,6 +550,7 @@ private:
     char   m_primaryWeaponName[64]; // remembered primary weapon classname for sidearm restoration
     int    m_reloadingClass;   // combat class currently reloading (-1 = none)
     int    m_lastEngineClip;   // last raw engine clip value (for detecting refills)
+    int    m_lastActiveWepIndex; // last active weapon entindex (for instant DM loadout profile sync)
     float  m_nextShotTime;     // timer for next round in spray
     int    m_reloadMags[INSBOT_COMBAT_CLASS_COUNT]; // reserve magazines consumed per weapon class this life
     bool   m_onSidearm;        // fell back to pistol

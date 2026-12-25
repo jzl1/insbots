@@ -19,6 +19,7 @@
 #include "turret.h"
 #include "turret_math.h"
 #include "turret_sound.h"
+#include "dm_compat.h"
 #include "turret_abi.h"
 #include "cfgvar.h"
 
@@ -2259,7 +2260,8 @@ static bool TurretIsValidEnemy( CTurret *t, int idx )
     if (!pi->IsConnected() || !pi->IsPlayer()) return false;
     if (pi->IsDead() || pi->IsObserver() || pi->IsHLTV()) return false;
     if (pi->GetTeamIndex() <= 0 || pi->GetTeamIndex() >= 3) return false;
-    if (pi->GetTeamIndex() == t->Team()) return false;
+    if (!DMCompat_IsFFA() && pi->GetTeamIndex() == t->Team()) return false;
+    if (DMCompat_IsSpawnProtected(idx)) return false;
     if (pi->GetHealth() <= 0) return false;
 
     // The origin-stack rejection: a fake client that connected but never got a

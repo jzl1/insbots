@@ -31,6 +31,7 @@
 #include "profile.h"
 #include "bot_internal.h"
 #include "sniper_overwatch.h"
+#include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
@@ -59,6 +60,7 @@ CBotRoster g_Bots;
 
 void CBotRoster::AssignPlayerSquad(int leaderIndex)
 {
+    if (!DMCompat_SquadsAllowed()) return;
     if (leaderIndex <= 0 || leaderIndex > gpGlobals->maxClients) return;
     edict_t *le = engine->PEntityOfEntIndex(leaderIndex);
     if (!le || le->IsFree() || !le->GetUnknown()) return;
@@ -142,6 +144,7 @@ void CBotRoster::AssignPlayerSquad(int leaderIndex)
 
 void CBotRoster::RefillPlayerSquad(int leaderIndex)
 {
+    if (!DMCompat_SquadsAllowed()) return;
     if (leaderIndex <= 0 || leaderIndex > gpGlobals->maxClients) return;
     edict_t *le = engine->PEntityOfEntIndex(leaderIndex);
     if (!le || le->IsFree() || !le->GetUnknown()) return;
@@ -220,6 +223,7 @@ void CBotRoster::RefillPlayerSquad(int leaderIndex)
 
 void CBotRoster::DispatchSquadOrder(int leaderIndex, int order, float wpX, float wpY, float wpZ)
 {
+    if (!DMCompat_SquadsAllowed() && order != SQUAD_ORDER_NONE) return;
     if (leaderIndex <= 0 || leaderIndex > 64) return;
 
     if ((order == SQUAD_ORDER_SUPPRESS || order == SQUAD_ORDER_MOVETO) && (wpX != 0.0f || wpY != 0.0f || wpZ != 0.0f))
@@ -311,6 +315,7 @@ void CBotRoster::DispatchSquadOrder(int leaderIndex, int order, float wpX, float
 
 void CBotRoster::UpdateSquadRoster(float now)
 {
+    if (!DMCompat_SquadsAllowed()) return;
     static float s_nextSquadRosterCheck = 0.0f;
     if (now < s_nextSquadRosterCheck) return;
     s_nextSquadRosterCheck = now + 1.0f;
@@ -1824,16 +1829,27 @@ void CBotRoster::FrameUpdate(bool simulating)
 
     if (simulating)
     {
+        float now = gpGlobals ? gpGlobals->curtime : 0.0f;
         HearingFrameUpdate();
-        UpdateSniperCaches(gpGlobals ? gpGlobals->curtime : 0.0f);
-        // Refresh the firefight zones before any bot thinks this frame, so a
-        // committed bot repathing this frame sees the current fights.
-        UpdateDangerZones(gpGlobals ? gpGlobals->curtime : 0.0f);
-        // Refresh the 15% capture detail before any bot thinks this frame, so
-        // every bot sees the same commitment set.
-        UpdateCaptureCommitments(gpGlobals ? gpGlobals->curtime : 0.0f);
-        UpdateSquadRoster(gpGlobals ? gpGlobals->curtime : 0.0f);
-        UpdateSquadLeaderThreats(gpGlobals ? gpGlobals->curtime : 0.0f);
+        if (!DMCompat_IsActive())
+        {
+            UpdateSniperCaches(now);
+            // Refresh the firefight zones before any bot thinks this frame, so a
+            // committed bot repathing this frame sees the current fights.
+            UpdateDangerZones(now);
+            // Refresh the 15% capture detail before any bot thinks this frame, so
+            // every bot sees the same commitment set.
+            UpdateCaptureCommitments(now);
+        }
+        else
+        {
+            NavClearDangerZones();
+        }
+        if (DMCompat_SquadsAllowed())
+        {
+            UpdateSquadRoster(now);
+            UpdateSquadLeaderThreats(now);
+        }
     }
 
     for (int i = 0; i < 64; i++)
