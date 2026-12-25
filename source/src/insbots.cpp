@@ -40,10 +40,13 @@
 extern CfgVar insbot_turret_freeze_fallback;
 
 #define INSBOTS_VERSION_NUM "0.21.2"
+#ifndef INSBOTS_VERSION_SUFFIX
+#define INSBOTS_VERSION_SUFFIX ""
+#endif
 #ifdef BUILD_TIMESTAMP
-#define INSBOTS_VERSION "0.21.2 (" BUILD_TIMESTAMP ")"
+#define INSBOTS_VERSION INSBOTS_VERSION_NUM INSBOTS_VERSION_SUFFIX " (" BUILD_TIMESTAMP ")"
 #else
-#define INSBOTS_VERSION "0.21.2 (" __DATE__ " " __TIME__ ")"
+#define INSBOTS_VERSION INSBOTS_VERSION_NUM INSBOTS_VERSION_SUFFIX " (" __DATE__ " " __TIME__ ")"
 #endif
 
 // ---- engine/game interface pointers ----------------------------------------

@@ -14,8 +14,12 @@ DEFS := -D_LINUX -DARCH=i486 -DNDEBUG -DINSBOT_PROFILER
 DEFS += -Dstricmp=strcasecmp -D_stricmp=strcasecmp -D_strnicmp=strncasecmp -Dstrnicmp=strncasecmp
 DEFS += -Dstrcmpi=strcasecmp -D_vsnprintf=vsnprintf -D_snprintf=snprintf
 DEFS += -D_strdup=strdup -D_alloca=alloca
-BUILD_TIME ?= $(shell date -u '+%b %d %Y %H:%M:%S')
+BUILD_TIME ?= $(shell LC_ALL=C date -u '+%b %d %Y %H:%M:%S')
+VERSION_SUFFIX ?=
 DEFS += -DBUILD_TIMESTAMP="\"$(BUILD_TIME)\""
+ifneq ($(strip $(VERSION_SUFFIX)),)
+DEFS += -DINSBOTS_VERSION_SUFFIX="\"$(VERSION_SUFFIX)\""
+endif
 WARN := -w -fno-strict-aliasing
 INC := -I$(SRC)
 INC += -I$(SRC)/bot

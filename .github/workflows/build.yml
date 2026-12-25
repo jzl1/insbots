@@ -1,62 +1,134 @@
 name: Build InsBots
 
 on:
+  schedule:
+    # Run daily at 00:00 UTC; check-changes gates compilation on new code/build commits.
+    - cron: '0 0 * * *'
+
   workflow_dispatch:
     inputs:
-      create_release:
-        description: 'Create GitHub Release with artifacts'
-        required: false
-        default: false
-        type: boolean
-      is_prerelease:
-        description: 'Mark as Pre-release'
-        required: false
-        default: false
-        type: boolean
+      release_mode:
+        description: 'Release publishing mode'
+        required: true
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - nightly
+          - versioned
       release_tag:
-        description: 'Release Tag (default: v0.21.2)'
+        description: 'Versioned release tag (e.g. v0.21.2, used when release_mode=versioned)'
         required: false
         default: 'v0.21.2'
+        type: string
+      is_prerelease:
+        description: 'Mark versioned release as Pre-release (used when release_mode=versioned)'
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: 'Optional custom release notes override for versioned releases (leave blank to auto-generate from commits)'
+        required: false
+        default: ''
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-insbots
+  cancel-in-progress: false
+
 jobs:
   # ============================================================================
-  # 1. Resolve Version Tag (Auto-generate UTC timestamp if blank)
+  # 1. Gate Scheduled Builds on New Code / Build Script Commits Since `nightly`
   # ============================================================================
-  prepare-version:
-    name: Resolve Version Tag
+  check-changes:
+    name: Check for New Commits
     runs-on: ubuntu-latest
     outputs:
-      release_tag: ${{ steps.version_step.outputs.tag }}
+      should_build: ${{ steps.gate.outputs.should_build }}
+      release_mode: ${{ steps.gate.outputs.release_mode }}
+      prev_nightly_sha: ${{ steps.gate.outputs.prev_nightly_sha }}
+      build_time: ${{ steps.gate.outputs.build_time }}
+      base_version: ${{ steps.gate.outputs.base_version }}
+      version_suffix: ${{ steps.gate.outputs.version_suffix }}
+
     steps:
-      - name: Generate Version Tag
-        id: version_step
+      - name: Checkout Repository (Full History & Tags)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Evaluate Build Gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_MODE: ${{ inputs.release_mode }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
-          TIMESTAMP=$(date -u +'%Y%m%d_%H%M%S')
-          if [ -n "${{ inputs.release_tag }}" ]; then
-            TAG="${{ inputs.release_tag }}"
-          else
-            TAG="v0.21.2_${TIMESTAMP}"
+          set -euo pipefail
+
+          BUILD_TIME=$(LC_ALL=C date -u '+%b %d %Y %H:%M:%S')
+          BASE_VERSION=$(sed -n 's/^#define INSBOTS_VERSION_NUM[[:space:]]*"\([^"]*\)".*/\1/p' source/src/insbots.cpp)
+          if [ -z "$BASE_VERSION" ]; then
+            echo "::error::Failed to read INSBOTS_VERSION_NUM from source/src/insbots.cpp"
+            exit 1
           fi
-          echo "tag=${TAG}" >> $GITHUB_OUTPUT
-          echo "Resolved release tag: ${TAG}"
+
+          PREV_NIGHTLY=$(git rev-parse --verify "refs/tags/nightly^{commit}" 2>/dev/null || true)
+          echo "prev_nightly_sha=${PREV_NIGHTLY}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
+
+          SHOULD_BUILD="false"
+          MODE="none"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SHOULD_BUILD="true"
+            MODE="${INPUT_RELEASE_MODE:-none}"
+            echo "Manual dispatch triggered (release_mode=${MODE})."
+          elif [ -z "$PREV_NIGHTLY" ]; then
+            echo "No existing 'nightly' tag found — scheduling initial nightly build."
+            SHOULD_BUILD="true"
+            MODE="nightly"
+          elif [ "$PREV_NIGHTLY" = "$HEAD_SHA" ]; then
+            echo "HEAD (${HEAD_SHA:0:7}) matches existing 'nightly' tag — skipping compile."
+          elif git diff --quiet "$PREV_NIGHTLY" "$HEAD_SHA" -- source/ linux/ compile_msvc.bat insbots_companion.sp translations/ insbots.vdf; then
+            echo "No changes in source/, linux/, compile_msvc.bat, insbots_companion.sp, translations/, or insbots.vdf since nightly (${PREV_NIGHTLY:0:7}..${HEAD_SHA:0:7}) — skipping compile."
+          else
+            echo "Detected code/build changes since nightly (${PREV_NIGHTLY:0:7}..${HEAD_SHA:0:7}):"
+            git diff --stat "$PREV_NIGHTLY" "$HEAD_SHA" -- source/ linux/ compile_msvc.bat insbots_companion.sp translations/ insbots.vdf
+            SHOULD_BUILD="true"
+            MODE="nightly"
+          fi
+
+          VERSION_SUFFIX=""
+          if [ "$MODE" = "nightly" ]; then
+            VERSION_SUFFIX="-nightly+${HEAD_SHA:0:7}"
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "release_mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "version_suffix=${VERSION_SUFFIX}" >> "$GITHUB_OUTPUT"
+          echo "Resolved build version: ${BASE_VERSION}${VERSION_SUFFIX} (${BUILD_TIME})"
 
   # ============================================================================
   # 2. Build Windows (x86) -> .zip
   # ============================================================================
   build-windows:
     name: Build Windows (x86)
+    needs: [check-changes]
+    if: ${{ needs.check-changes.outputs.should_build == 'true' }}
     runs-on: windows-latest
 
     steps:
       - name: Checkout InsBots Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout HL2SDK (Episode 1)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: alliedmodders/hl2sdk
           ref: episode1
@@ -71,8 +143,13 @@ jobs:
         shell: pwsh
         env:
           HL2SDK: ${{ github.workspace }}\hl2sdk
+          BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
         run: |
           .\compile_msvc.bat
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path "insbots.dll")) {
+            throw "Windows build failed (exit code: $LASTEXITCODE)"
+          }
 
       - name: Setup SourceMod & Compile Companion Plugin
         shell: pwsh
@@ -80,8 +157,11 @@ jobs:
           Invoke-WebRequest -Uri "https://sm.alliedmods.net/smdrop/1.11/sourcemod-1.11.0-git6968-windows.zip" -OutFile "sourcemod.zip"
           Expand-Archive -Path "sourcemod.zip" -DestinationPath "sm_temp"
           & "sm_temp\addons\sourcemod\scripting\spcomp.exe" -i"sm_temp\addons\sourcemod\scripting\include" insbots_companion.sp -o"insbots_companion.smx"
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path "insbots_companion.smx")) {
+            throw "Companion plugin compilation failed (exit code: $LASTEXITCODE)"
+          }
 
-      - name: Prepare Windows Package
+      - name: Prepare Windows Package (.zip)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path "pkg_win/addons/sourcemod/plugins" -Force | Out-Null
@@ -93,7 +173,6 @@ jobs:
           Copy-Item -Path "README.md" -Destination "pkg_win/"
           Copy-Item -Path "LICENSE" -Destination "pkg_win/"
 
-          # Create .zip package for Windows
           Compress-Archive -Path "pkg_win/*" -DestinationPath "insbots-windows-x86.zip" -Force
 
       - name: Upload Windows Package Artifact
@@ -107,14 +186,16 @@ jobs:
   # ============================================================================
   build-linux:
     name: Build Linux (i486)
+    needs: [check-changes]
+    if: ${{ needs.check-changes.outputs.should_build == 'true' }}
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout InsBots Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout HL2SDK (Episode 1)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: alliedmodders/hl2sdk
           ref: episode1
@@ -127,8 +208,11 @@ jobs:
           sudo apt-get install -y gcc-multilib g++-multilib
 
       - name: Build insbots_i486.so
+        env:
+          BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
         run: |
-          make -C linux SDK="${{ github.workspace }}/hl2sdk"
+          make -C linux SDK="${{ github.workspace }}/hl2sdk" BUILD_TIME="$BUILD_TIME" VERSION_SUFFIX="$VERSION_SUFFIX"
 
       - name: Setup SourceMod & Compile Companion Plugin
         run: |
@@ -148,7 +232,6 @@ jobs:
           cp README.md pkg_linux/
           cp LICENSE pkg_linux/
 
-          # Create .tar.gz package for Linux
           tar -czf insbots-linux-i486.tar.gz -C pkg_linux .
 
       - name: Upload Linux Package Artifact
@@ -158,75 +241,213 @@ jobs:
           path: insbots-linux-i486.tar.gz
 
   # ============================================================================
-  # 4. Optional Release Publisher
+  # 4. Publish Rolling Nightly or Versioned GitHub Release
   # ============================================================================
   publish-release:
     name: Publish Release
-    needs: [prepare-version, build-windows, build-linux]
-    if: ${{ inputs.create_release == true }}
+    needs: [check-changes, build-windows, build-linux]
+    if: ${{ needs.check-changes.outputs.should_build == 'true' && needs.check-changes.outputs.release_mode != 'none' }}
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - name: Checkout Repository (Full History & Tags)
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      # softprops/action-gh-release creates LIGHTWEIGHT tags, which do not carry a
-      # tagger or date. Every other release tag in this repo (v0.19.24, v0.20.0,
-      # v0.20.1) is annotated, and v0.20.3 was lightweight only because this action
-      # made it. Creating the annotated tag here FIRST means the release step below
-      # reuses the existing tag instead of creating its own lightweight one.
-      - name: Create Annotated Tag
-        env:
-          TAG: ${{ needs.prepare-version.outputs.release_tag }}
-          TARGET: ${{ github.sha }}
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          existing=$(git ls-remote --tags origin "refs/tags/${TAG}")
-          if [ -n "$existing" ]; then
-            # An annotated tag has a peeled "^{}" line; a lightweight tag does not.
-            peeled=$(git ls-remote --tags origin "refs/tags/${TAG}^{}")
-            if [ -n "$peeled" ]; then
-              echo "Tag ${TAG} already exists and is annotated; leaving it untouched."
-            else
-              echo "::warning::Tag ${TAG} already exists but is LIGHTWEIGHT, not annotated. Leaving it as-is; delete the tag and re-run to replace it with an annotated one."
-            fi
-          else
-            git tag -a "${TAG}" "${TARGET}" -m "${TAG}"
-            git push origin "refs/tags/${TAG}"
-            echo "Created annotated tag ${TAG} at ${TARGET}."
-          fi
-      - name: Download Windows Artifacts
+      - name: Download Windows Artifact
         uses: actions/download-artifact@v4
         with:
           name: insbots-windows-x86-package
           path: release_assets
 
-      - name: Download Linux Artifacts
+      - name: Download Linux Artifact
         uses: actions/download-artifact@v4
         with:
           name: insbots-linux-i486-package
           path: release_assets
 
-      - name: Create GitHub Release
+      # softprops/action-gh-release creates LIGHTWEIGHT tags, which do not carry a
+      # tagger or date. Creating/updating the annotated tag here FIRST ensures every
+      # release tag (including rolling `nightly`) stays annotated.
+      - name: Prepare Annotated Tag & Release Notes
+        id: release_meta
+        env:
+          RELEASE_MODE: ${{ needs.check-changes.outputs.release_mode }}
+          PREV_NIGHTLY_SHA: ${{ needs.check-changes.outputs.prev_nightly_sha }}
+          BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          BASE_VERSION: ${{ needs.check-changes.outputs.base_version }}
+          VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.is_prerelease }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          TARGET: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          SHORT_SHA="${TARGET:0:7}"
+
+          if [ "$RELEASE_MODE" = "nightly" ]; then
+            TAG="nightly"
+            TITLE="${BASE_VERSION}${VERSION_SUFFIX} (${BUILD_TIME})"
+            PRERELEASE="true"
+            MAKE_LATEST="false"
+
+            # Force-update rolling annotated tag to current HEAD
+            git tag -fa "${TAG}" "${TARGET}" -m "${TITLE}"
+            git push --force origin "refs/tags/${TAG}"
+            echo "Updated annotated tag ${TAG} -> ${TARGET} (${TITLE})."
+          else
+            TAG="${INPUT_TAG}"
+            if [ -z "$TAG" ] || [ "$TAG" = "nightly" ]; then
+              echo "::error::Invalid versioned release_tag '${TAG}'. Provide a non-empty tag other than 'nightly'."
+              exit 1
+            fi
+
+            TITLE="${TAG}"
+            if [ "$INPUT_PRERELEASE" = "true" ]; then
+              PRERELEASE="true"
+              MAKE_LATEST="false"
+            else
+              PRERELEASE="false"
+              MAKE_LATEST="true"
+            fi
+
+            # Create annotated tag before action-gh-release so tags stay annotated
+            existing=$(git ls-remote --tags origin "refs/tags/${TAG}")
+            if [ -n "$existing" ]; then
+              peeled=$(git ls-remote --tags origin "refs/tags/${TAG}^{}")
+              if [ -n "$peeled" ]; then
+                echo "Tag ${TAG} already exists and is annotated; leaving it untouched."
+              else
+                echo "::warning::Tag ${TAG} already exists but is LIGHTWEIGHT, not annotated. Leaving it as-is; delete the tag and re-run to replace it with an annotated one."
+              fi
+            else
+              git tag -a "${TAG}" "${TARGET}" -m "${TAG}"
+              git push origin "refs/tags/${TAG}"
+              echo "Created annotated tag ${TAG} at ${TARGET}."
+            fi
+          fi
+
+          # Generate release_body.md from semantic commits (unless overridden)
+          python3 - <<'PYEOF'
+          import os, re, subprocess
+
+          mode = os.environ["RELEASE_MODE"]
+          prev_nightly = os.environ.get("PREV_NIGHTLY_SHA", "").strip()
+          build_time = os.environ["BUILD_TIME"].strip()
+          base_version = os.environ["BASE_VERSION"].strip()
+          version_suffix = os.environ.get("VERSION_SUFFIX", "").strip()
+          tag = "nightly" if mode == "nightly" else os.environ.get("INPUT_TAG", "").strip()
+          custom_notes = os.environ.get("INPUT_NOTES", "").strip()
+          target = os.environ["TARGET"]
+          short_sha = target[:7]
+          repo = os.environ["REPO"]
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          nightly_label = f"{base_version}{version_suffix} ({build_time})"
+
+          if mode == "versioned" and custom_notes:
+              body = custom_notes + "\n"
+          else:
+              prev_ref = ""
+              if mode == "nightly":
+                  if prev_nightly and prev_nightly != target:
+                      prev_ref = prev_nightly
+              else:
+                  tags = [t for t in git("tag", "--sort=-creatordate").splitlines() if t and t != "nightly" and t != tag]
+                  if tags:
+                      prev_ref = tags[0]
+
+              rev_range = f"{prev_ref}..{target}" if prev_ref else target
+              log_args = ["log", "--no-merges", "--pretty=format:%h%x09%s"]
+              if not prev_ref and mode == "nightly":
+                  log_args.extend(["-n", "20"])
+              log_args.append(rev_range)
+              raw = git(*log_args)
+              entries = [line.split("\t", 1) for line in raw.splitlines() if "\t" in line]
+
+              sections = {
+                  "Features": [],
+                  "Bug Fixes": [],
+                  "Performance & Refactoring": [],
+                  "Other Changes": [],
+              }
+              prefix_re = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
+              for h, subj in entries:
+                  m = prefix_re.match(subj)
+                  if m:
+                      kind = m.group(1).lower()
+                      scope = m.group(2)
+                      desc = m.group(4)
+                      prefix = f"**{scope}:** " if scope else ""
+                      bullet = f"- {prefix}{desc} (`{h}`)"
+                      if kind == "feat":
+                          sections["Features"].append(bullet)
+                      elif kind == "fix":
+                          sections["Bug Fixes"].append(bullet)
+                      elif kind in ("perf", "refactor"):
+                          sections["Performance & Refactoring"].append(bullet)
+                      else:
+                          sections["Other Changes"].append(bullet)
+                  else:
+                      sections["Other Changes"].append(f"- {subj} (`{h}`)")
+
+              lines = []
+              if mode == "nightly":
+                  lines.append(f"Automated nightly build `{nightly_label}` from commit [`{short_sha}`](https://github.com/{repo}/commit/{target}).")
+                  lines.append("")
+                  if prev_ref:
+                      lines.append(f"### Changes Since Previous Nightly (`{prev_ref[:7]}`)")
+                  else:
+                      lines.append("### Recent Commits")
+              else:
+                  lines.append(f"### What's Changed in {tag}")
+
+              lines.append("")
+              any_items = False
+              for heading, items in sections.items():
+                  if items:
+                      any_items = True
+                      lines.append(f"#### {heading}")
+                      lines.extend(items)
+                      lines.append("")
+              if not any_items:
+                  lines.append(f"- Rebuilt from commit [`{short_sha}`](https://github.com/{repo}/commit/{target}).")
+                  lines.append("")
+
+              if prev_ref:
+                  prev_label = prev_ref[:7] if mode == "nightly" else prev_ref
+                  lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_label}...{short_sha if mode == 'nightly' else tag}")
+
+              body = "\n".join(lines).rstrip() + "\n"
+
+          with open("release_body.md", "w", encoding="utf-8") as f:
+              f.write(body)
+          print("--- Generated release_body.md ---")
+          print(body)
+          PYEOF
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "make_latest=${MAKE_LATEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.prepare-version.outputs.release_tag }}
-          name: ${{ needs.prepare-version.outputs.release_tag }}
-          prerelease: ${{ inputs.is_prerelease }}
-          make_latest: true
-          body: |
-            ### What's New in v0.21.2:
-            * **Generic Physical Transitions:** Step, jump, drop, transition, and landing geometry now resolve from physical portals and floor traces instead of NAV elevation deltas. Stairs keep NAV surface height as the primary reference, with floor tracing used only when the NAV value is out of tolerance.
-            * **Haditha Special Cases Removed:** The Haditha-specific steering module and both bundled Haditha nav-fixup sidecars are gone; the optional sidecar system remains. Basement-gate, tunnel, and drop behavior now comes from the shared navigation and steering code, so other maps get the same handling.
-            * **Tunnel & Doorway Stability:** Runway staging now derives its heading from the current waypoint before probing, and drop approaches keep their 28u staging point only when it is safely ahead. This eliminates the portal ping-pong that could trap bots at tunnel transitions and drop lips.
-            * **Stronger Stuck Recovery:** Teleport recovery targets physical portals and searches a deterministic 5x5 hull-safe destination grid. Stuck bots reroute before teleporting, and reference-counted body-grace leases let crowded bots separate without pinning each other.
-            * **Scoped Low-Ceiling Handling:** Ducking now uses a forward overhang trace instead of NAV CROUCH flags, so bots no longer crouch through every flagged corridor while still ducking under real low ceilings.
-
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.title }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.release_meta.outputs.make_latest }}
+          body_path: release_body.md
           files: |
             release_assets/insbots-windows-x86.zip
             release_assets/insbots-linux-i486.tar.gz

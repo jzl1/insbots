@@ -50,8 +50,13 @@ if defined HL2SDK (
     set "SDK=F:\claude\hl2sdk-episode1\hl2sdk-episode1"
 )
 
-for /f "delims=" %%i in ('powershell -NoProfile -Command "[DateTime]::UtcNow.ToString('MMM dd yyyy HH:mm:ss')" ') do set BUILD_TIME=%%i
+if not defined BUILD_TIME (
+    for /f "delims=" %%i in ('powershell -NoProfile -Command "[DateTime]::UtcNow.ToString('MMM dd yyyy HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)" ') do set "BUILD_TIME=%%i"
+)
 set DEFS=/D_WIN32 /DWIN32 /D_WINDOWS /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DVERSION_SAFE_STEAM_API_INTERFACES /DINSBOT_PROFILER /DBUILD_TIMESTAMP="\"%BUILD_TIME%\""
+if defined VERSION_SUFFIX (
+    set DEFS=%DEFS% /DINSBOTS_VERSION_SUFFIX="\"%VERSION_SUFFIX%\""
+)
 set INCLUDES=/I source/src /I source/src/shims /I source/src/bot /I "%SDK%\public" /I "%SDK%\public\tier0" /I "%SDK%\public\tier1" /I "%SDK%\public\dlls" /I "%SDK%\public\engine" /I "%SDK%\public\vstdlib" /I "%SDK%\public\mathlib" /I "%SDK%\game_shared" /I "%SDK%\tier1" /I "%SDK%\dlls"
 
 echo Compiling insbots sources with MSVC (UTC: %BUILD_TIME%)...
@@ -146,4 +151,5 @@ if %ERRORLEVEL% EQU 0 (
     echo SUCCESS: insbots.dll compiled and built successfully!
 ) else (
     echo Linking failed!
+    exit /b %ERRORLEVEL%
 )
