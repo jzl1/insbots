@@ -182,13 +182,13 @@ jobs:
           path: insbots-windows-x86.zip
 
   # ============================================================================
-  # 3. Build Linux (i486) -> .tar.gz
+  # 3. Build Linux (i486) -> .tar.gz (debian:bullseye / GLIBC 2.31)
   # ============================================================================
   build-linux:
     name: Build Linux (i486)
     needs: [check-changes]
     if: ${{ needs.check-changes.outputs.should_build == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout InsBots Repository
@@ -201,25 +201,42 @@ jobs:
           ref: episode1
           path: hl2sdk
 
-      - name: Install 32-bit Multilib Dependencies
-        run: |
-          sudo dpkg --add-architecture i386
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib
-
-      - name: Build insbots_i486.so
-        env:
-          BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
-          VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
-        run: |
-          make -C linux SDK="${{ github.workspace }}/hl2sdk" BUILD_TIME="$BUILD_TIME" VERSION_SUFFIX="$VERSION_SUFFIX"
-
-      - name: Setup SourceMod & Compile Companion Plugin
+      - name: Download SourceMod
         run: |
           wget "https://sm.alliedmods.net/smdrop/1.11/sourcemod-1.11.0-git6968-linux.tar.gz" -O sourcemod.tar.gz
           tar -xzf sourcemod.tar.gz
           chmod +x addons/sourcemod/scripting/spcomp
-          addons/sourcemod/scripting/spcomp -iaddons/sourcemod/scripting/include insbots_companion.sp -o insbots_companion.smx
+
+      - name: Build insbots_i486.so & Companion Plugin (debian:bullseye)
+        env:
+          BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e BUILD_TIME="$BUILD_TIME" \
+            -e VERSION_SUFFIX="$VERSION_SUFFIX" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            debian:bullseye bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              dpkg --add-architecture i386
+              if ! apt-get update; then
+                sed -i "s|deb.debian.org/debian-security|archive.debian.org/debian-security|g; s|deb.debian.org/debian|archive.debian.org/debian|g; /bullseye-updates/d" /etc/apt/sources.list
+                apt-get update
+              fi
+              apt-get install -y --no-install-recommends make gcc-multilib g++-multilib
+
+              make -C linux SDK=/work/hl2sdk BUILD_TIME="$BUILD_TIME" VERSION_SUFFIX="$VERSION_SUFFIX"
+
+              echo "=== GLIBC symbol requirements ==="
+              (readelf --dyn-syms -W insbots_i486.so | grep -oE "GLIBC_[0-9.]+" | sort -Vu) || true
+
+              addons/sourcemod/scripting/spcomp -iaddons/sourcemod/scripting/include insbots_companion.sp -o insbots_companion.smx
+
+              chown -R "$HOST_UID:$HOST_GID" insbots_i486.so insbots_companion.smx linux/build
+            '
 
       - name: Prepare Linux Package (.tar.gz)
         run: |
