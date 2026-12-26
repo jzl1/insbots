@@ -66,21 +66,15 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_RELEASE_MODE: ${{ inputs.release_mode }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
           BUILD_TIME=$(LC_ALL=C date -u '+%b %d %Y %H:%M:%S')
-          BASE_VERSION=$(sed -n 's/^#define INSBOTS_VERSION_NUM[[:space:]]*"\([^"]*\)".*/\1/p' source/src/insbots.cpp)
-          if [ -z "$BASE_VERSION" ]; then
-            echo "::error::Failed to read INSBOTS_VERSION_NUM from source/src/insbots.cpp"
-            exit 1
-          fi
-
           PREV_NIGHTLY=$(git rev-parse --verify "refs/tags/nightly^{commit}" 2>/dev/null || true)
           echo "prev_nightly_sha=${PREV_NIGHTLY}" >> "$GITHUB_OUTPUT"
           echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
-          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
 
           SHOULD_BUILD="false"
           MODE="none"
@@ -104,11 +98,32 @@ jobs:
             MODE="nightly"
           fi
 
+          if [ "$MODE" = "versioned" ]; then
+            if [ -z "$INPUT_RELEASE_TAG" ] || [ "$INPUT_RELEASE_TAG" = "nightly" ]; then
+              echo "::error::Invalid versioned release_tag '${INPUT_RELEASE_TAG}'. Provide a non-empty tag other than 'nightly'."
+              exit 1
+            fi
+            BASE_VERSION="${INPUT_RELEASE_TAG#[vV]}"
+          else
+            LATEST_TAG=$(git -c versionsort.suffix=- tag --list 'v[0-9]*' --sort=-v:refname | sed -n '1p')
+            if [ -n "$LATEST_TAG" ]; then
+              BASE_VERSION="${LATEST_TAG#[vV]}"
+            else
+              BASE_VERSION=$(sed -n 's/^[[:space:]]*#define INSBOTS_VERSION_NUM[[:space:]]*"\([^"]*\)".*/\1/p' source/src/insbots.cpp)
+            fi
+          fi
+
+          if [ -z "$BASE_VERSION" ]; then
+            echo "::error::Failed to resolve base version from Git tags or source/src/insbots.cpp"
+            exit 1
+          fi
+
           VERSION_SUFFIX=""
           if [ "$MODE" = "nightly" ]; then
             VERSION_SUFFIX="-nightly+${HEAD_SHA:0:7}"
           fi
 
+          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
           echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
           echo "release_mode=${MODE}" >> "$GITHUB_OUTPUT"
           echo "version_suffix=${VERSION_SUFFIX}" >> "$GITHUB_OUTPUT"
@@ -144,6 +159,7 @@ jobs:
         env:
           HL2SDK: ${{ github.workspace }}\hl2sdk
           BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          VERSION_NUM: ${{ needs.check-changes.outputs.base_version }}
           VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
         run: |
           .\compile_msvc.bat
@@ -210,12 +226,14 @@ jobs:
       - name: Build insbots_i486.so & Companion Plugin (debian:bullseye)
         env:
           BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
+          VERSION_NUM: ${{ needs.check-changes.outputs.base_version }}
           VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/work" \
             -w /work \
             -e BUILD_TIME="$BUILD_TIME" \
+            -e VERSION_NUM="$VERSION_NUM" \
             -e VERSION_SUFFIX="$VERSION_SUFFIX" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
@@ -227,7 +245,7 @@ jobs:
               apt-get -o Acquire::Check-Valid-Until=false update
               apt-get install -y --no-install-recommends make gcc-multilib g++-multilib
 
-              make -C linux SDK=/work/hl2sdk BUILD_TIME="$BUILD_TIME" VERSION_SUFFIX="$VERSION_SUFFIX"
+              make -C linux SDK=/work/hl2sdk BUILD_TIME="$BUILD_TIME" VERSION_NUM="$VERSION_NUM" VERSION_SUFFIX="$VERSION_SUFFIX"
 
               echo "=== GLIBC symbol requirements ==="
               (readelf --dyn-syms -W insbots_i486.so | grep -oE "GLIBC_[0-9.]+" | sort -Vu) || true

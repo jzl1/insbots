@@ -39,7 +39,9 @@
 // Defined in turret.cpp; insbots.cpp reads it to drive the freeze window.
 extern CfgVar insbot_turret_freeze_fallback;
 
+#ifndef INSBOTS_VERSION_NUM
 #define INSBOTS_VERSION_NUM "0.21.2"
+#endif
 #ifndef INSBOTS_VERSION_SUFFIX
 #define INSBOTS_VERSION_SUFFIX ""
 #endif

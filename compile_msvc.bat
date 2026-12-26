@@ -54,6 +54,9 @@ if not defined BUILD_TIME (
     for /f "delims=" %%i in ('powershell -NoProfile -Command "[DateTime]::UtcNow.ToString('MMM dd yyyy HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)" ') do set "BUILD_TIME=%%i"
 )
 set DEFS=/D_WIN32 /DWIN32 /D_WINDOWS /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DVERSION_SAFE_STEAM_API_INTERFACES /DINSBOT_PROFILER /DBUILD_TIMESTAMP="\"%BUILD_TIME%\""
+if defined VERSION_NUM (
+    set DEFS=%DEFS% /DINSBOTS_VERSION_NUM="\"%VERSION_NUM%\""
+)
 if defined VERSION_SUFFIX (
     set DEFS=%DEFS% /DINSBOTS_VERSION_SUFFIX="\"%VERSION_SUFFIX%\""
 )

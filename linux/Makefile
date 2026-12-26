@@ -15,8 +15,12 @@ DEFS += -Dstricmp=strcasecmp -D_stricmp=strcasecmp -D_strnicmp=strncasecmp -Dstr
 DEFS += -Dstrcmpi=strcasecmp -D_vsnprintf=vsnprintf -D_snprintf=snprintf
 DEFS += -D_strdup=strdup -D_alloca=alloca
 BUILD_TIME ?= $(shell LC_ALL=C date -u '+%b %d %Y %H:%M:%S')
+VERSION_NUM ?=
 VERSION_SUFFIX ?=
 DEFS += -DBUILD_TIMESTAMP="\"$(BUILD_TIME)\""
+ifneq ($(strip $(VERSION_NUM)),)
+DEFS += -DINSBOTS_VERSION_NUM="\"$(VERSION_NUM)\""
+endif
 ifneq ($(strip $(VERSION_SUFFIX)),)
 DEFS += -DINSBOTS_VERSION_SUFFIX="\"$(VERSION_SUFFIX)\""
 endif
