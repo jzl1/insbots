@@ -27,6 +27,7 @@
 #include "objective.h"
 #include "voice.h"
 #include "cfgvar.h"
+#include "difficulty.h"
 #include "profile.h"
 #include "server_class.h"
 #include "dt_send.h"
@@ -471,8 +472,8 @@ static void Cmd_InsBot_AddArg(const char *arg)
 
 static void Cmd_InsBot_Status()
 {
-    Msg("[insbots] v%s | bots: %d | nav: %s (%d areas) | objectives: %d (home1 %s, home2 %s)\n",
-        INSBOTS_VERSION, g_Bots.Count(),
+    Msg("[insbots] v%s | difficulty: %s | bots: %d | nav: %s (%d areas) | objectives: %d (home1 %s, home2 %s)\n",
+        INSBOTS_VERSION, Difficulty_GetCurrentName(), g_Bots.Count(),
         g_NavMesh.IsLoaded() ? "loaded" : "NOT loaded",
         g_NavMesh.Count(), g_Objectives.Count(),
         g_Objectives.m_homeSamples[1] ? "learned" : "-",
@@ -647,6 +648,7 @@ static void Cmd_InsBot()
             "  insbot kick           kick one bot\n"
             "  insbot kickall        kick all bots\n"
             "  insbot status         bot / nav / objective status\n"
+            "  insbot difficulty [p] show or apply a difficulty preset (easy, normal, hard, hell)\n"
             "  insbot navreload      reload the current map's nav mesh\n"
             "  insbot forget         wipe the learned bad-link memory for this map\n"
             "  insbot objdebug       dump objective ownership fields (for tuning)\n"
@@ -685,6 +687,31 @@ if (!_stricmp(sub, "coverocc")) { Cmd_CoverOcc(); return; }
     if (!_stricmp(sub, "debugammo")) { InsBot_DebugAmmo(); return; }
     if (!_stricmp(sub, "version"))  { Msg("[insbots] version %s\n", INSBOTS_VERSION); return; }
     if (!_stricmp(sub, "version_raw")) { Msg("%s\n", INSBOTS_VERSION); return; }
+    if (!_stricmp(sub, "difficulty_raw")) { Msg("%s\n", Difficulty_GetCurrentName()); return; }
+    if (!_stricmp(sub, "difficulty"))
+    {
+        if (argc < 3 || !engine->Cmd_Argv(2)[0])
+        {
+            Msg("[insbots] difficulty: %s (presets: easy, normal, hard, hell)\n",
+                Difficulty_GetCurrentName());
+            return;
+        }
+        const char *presetArg = engine->Cmd_Argv(2);
+        int applied = 0, missing = 0;
+        if (!Difficulty_ApplyByName(presetArg, &applied, &missing))
+        {
+            Msg("[insbots] unknown difficulty '%s' (usage: insbot difficulty <easy|normal|hard|hell>)\n",
+                presetArg);
+            return;
+        }
+        if (missing > 0)
+            Msg("[insbots] difficulty set to '%s' (applied %d settings, %d missing)\n",
+                Difficulty_GetCurrentName(), applied, missing);
+        else
+            Msg("[insbots] difficulty set to '%s' (applied %d settings)\n",
+                Difficulty_GetCurrentName(), applied);
+        return;
+    }
     if (!_stricmp(sub, "freeze"))
     {
         bool b = insbot_freeze.GetBool();
@@ -789,6 +816,7 @@ if (!_stricmp(sub, "coverocc")) { Cmd_CoverOcc(); return; }
         }
         valueBuf[vlen] = 0;
         c->SetValue(valueBuf);
+        Difficulty_OnCfgVarSet(c->Name(), c->GetString());
         Msg("[insbots] %s = %s\n", c->Name(), c->GetString());
         return;
     }

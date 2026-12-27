@@ -4,11 +4,43 @@ All InsBots settings are configured in `server.cfg` or live in console using:
 ```text
 insbot set <cvar> <value>
 insbot get <cvar>
+insbot difficulty [easy|normal|hard|hell]
+insbot difficulty_raw
 ```
 
 As of v0.21.2 the plugin exposes **261 settings**. This guide covers the
 commonly tuned ones; the complete list is printed in-console by `insbot list`
 and mirrored in `cvars.txt` at the repository root.
+
+---
+
+## 0. Difficulty Presets
+
+Use `insbot difficulty <easy|normal|hard|hell>` to atomically apply a curated
+combat, perception, weapon-class, and ordnance profile (takes effect live on
+active bots). Running `insbot difficulty` with no arguments prints the active
+preset, and `insbot difficulty_raw` prints the bare lowercase name (`easy`,
+`normal`, `hard`, `hell`, or `custom`) for SourceMod plugins.
+
+- On plugin load, compiled `CfgVar` defaults stay untouched (`custom`) until
+  `insbot difficulty <preset>` is invoked.
+- Applying a preset normalizes `rifle_*`/`lmg_*` aim/reaction/range overrides
+  to `-1` (inherit) and all 7 classes' `*_recoil_control` to `inherit`, while
+  leaving server-layout settings (`quota`, `reserve`, `class_quota_*`,
+  `*_reserve_mags`, `*_stop_dist`, `aggression`, `smoke*`, `turret_*`, and
+  nav/unstuck settings) untouched.
+- Manually editing any preset-controlled setting via `insbot set` to a value
+  that differs from the active preset flips the reported difficulty to `custom`.
+
+| Setting | `easy` | `normal` | `hard` | `hell` |
+|---|---:|---:|---:|---:|
+| `reaction` / `aim_error` / `aim_speed` | `1.00` / `6.0` / `180` | `0.70` / `3.8` / `220` | `0.50` / `2.0` / `260` | `0.15` / `0.5` / `420` |
+| `recoil_control` / `burst_pause` | `realistic` / `0.80` | `aimerror` / `0.60` | `perfect` / `0.45` | `perfect` (+100%) / `0.15` |
+| `fov` / `vis_range` / `hear_range` | `95` / `1800` / `600` | `110` / `2200` / `850` | `120` / `2500` / `1000` | `165` / `3800` / `1600` |
+| `lose_time` / `intel_time` | `0.7` / `5` | `1.0` / `9` | `1.2` / `15` | `2.5` / `25` |
+| `grenades` / `grenade_chance` / `grenade_cooldown` | `0` / `0.0` / `45` | `1` / `0.20` / `35` | `1` / `0.50` / `30` | `1` / `0.75` / `15` |
+| `m203_chance` / `m203_obj_chance` / `m203_cooldown` | `0.20` / `0.20` / `25` | `0.45` / `0.50` / `10` | `0.80` / `1.0` / `0.5` | `0.95` / `1.0` / `0.25` |
+| `rpg_cooldown` / `rpg_detect_range` / `rpg_engage_range` | `10.0` / `2400` / `1800` | `4.0` / `3200` / `2800` | `1.0` / `4000` / `4000` | `0.5` / `4500` / `4500` |
 
 ---
 
