@@ -12,6 +12,7 @@
 enum InsBotsLinuxOffset
 {
     INS_LINUX_M_COLLISION_GROUP       = 0x01F0,
+    INS_LINUX_M_N_HITBOX_SET          = 0x0364,
     INS_LINUX_M_NBUTTONS              = 0x0778,
     INS_LINUX_M_FL_NEXT_ATTACK        = 0x0A30,
     INS_LINUX_M_H_MY_WEAPONS          = 0x0A38,
@@ -42,6 +43,9 @@ enum InsBotsLinuxOffset
     INS_LINUX_MUZZLE_ORIGIN           = 0x10BC,
     INS_LINUX_MUZZLE_ANGLES           = 0x10C8,
     INS_LINUX_RPG_PRIMARY_ATTACK_SLOT = 213,
+    // CBaseAnimating::GetBoneTransform(int, matrix3x4_t&) inherited by CINSPlayer
+    // (_ZTV10CINSPlayer slot 168, +0x2A0 -> 0x544BDC).
+    INS_LINUX_GET_BONE_TRANSFORM_SLOT = 168,
 
     // ---- Humvee auto-turret (see turret_abi.h) ----------------------------
     // Measured from the shipped server_i486.so and confirmed live on srcds.
@@ -76,5 +80,8 @@ enum InsBotsLinuxOffset
 #define INSBOTS_WIN_TURRET_OTD_SLOT          53
 #define INSBOTS_WIN_TURRET_ACCEPTINPUT_SLOT  34
 #define INSBOTS_WIN_TURRET_ALLOCPOOLEDSTRING_RVA 0x7DC10ul
+// CBaseAnimating::GetBoneTransform(int, matrix3x4_t&) inherited by CINSPlayer
+// (CINSPlayer primary vtable slot 167, +0x29C -> 0x100219A0).
+#define INSBOTS_WIN_GET_BONE_TRANSFORM_SLOT  167
 
 #endif

@@ -71,6 +71,7 @@ preset, and `insbot difficulty_raw` prints the bare lowercase name (`easy`,
 | `hear_speed` | `120` | Minimum horizontal speed (units/s) for movement to count as footsteps. |
 | `aim_speed` | `260` | Maximum aim turn speed in degrees per second. |
 | `aim_error` | `4.0` | Inherent aim variance in degrees. |
+| `hitbox_aim` | `1` | Aim at enemy player hitboxes (Chest → Head → Lower Torso) with automatic hull Z-offset fallback (`0` = legacy Z-offsets). |
 | `reaction` | `0.6` | Reaction delay before firing in seconds. |
 | `lose_time` | `1.2` | Seconds a bot keeps tracking an enemy after losing sight. |
 | `burst_pause` | `0.45` | Pause duration between weapon bursts in seconds. |

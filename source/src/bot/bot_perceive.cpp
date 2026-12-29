@@ -32,14 +32,22 @@
 #include "profile.h"
 #include "bot_internal.h"
 #include "turret.h"
+#include "iserverentity.h"
+#include "engine/ivmodelinfo.h"
+#include "studio.h"
 #include "vehicle_target_math.h"
+#include "hitbox_aim_math.h"
+#include "linux_offsets.h"
 #include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
 extern IEngineTrace         *enginetrace;
+extern IVModelInfo          *modelinfo;
 extern IPlayerInfoManager   *playerinfomanager;
 extern CGlobalVars          *gpGlobals;
+extern int                   s_offset_m_nHitboxSet;
+extern CfgVar                insbot_hitbox_aim;
 extern CfgVar                insbot_hear;
 extern CfgVar                insbot_hear_range;
 extern CfgVar                insbot_hear_speed;
@@ -340,10 +348,126 @@ bool CInsBot::UpdateHearing(float now, const Vector &pos, float &fwd, float &sid
 // open-space aim remains unchanged, then try the upper torso and head for
 // targets that are visible over partial cover. A live maxs height keeps the
 // points honest when the enemy is crouched or prone.
+#ifdef _WIN32
+typedef void (__thiscall *InsGetBoneTransformFn)(void *, int, matrix3x4_t *);
+#else
+typedef void (*InsGetBoneTransformFn)(void *, int, matrix3x4_t *);
+#endif
+
+// Resolve up to 3 world-space hitbox centers on target in priority order:
+//   Chest (Spine1, INS group 3) -> Head (group 1) -> Lower Torso (Spine, group 4).
+// Uses CBaseAnimating::GetBoneTransform() (backed by the engine's 0.1s per-entity
+// CBoneCache) and validates every output matrix/point before accepting it.
+// Returns 0 on any failure so BuildEnemyTargetPoints() falls back cleanly to
+// the legacy hull Z-offsets.
+static int BuildHitboxTargetPoints(edict_t *target, const Vector &origin,
+                                   Vector *points, int maxPoints)
+{
+    if (!insbot_hitbox_aim.GetBool() || !modelinfo || !target || !points || maxPoints <= 0)
+        return 0;
+
+    IServerUnknown *unk = target->GetUnknown();
+    void *baseEnt = unk ? unk->GetBaseEntity() : 0;
+    IServerEntity *se = target->GetIServerEntity();
+    if (!baseEnt || !se) return 0;
+
+    const model_t *mod = modelinfo->GetModel(se->GetModelIndex());
+    if (!mod) return 0;
+    const studiohdr_t *hdr = modelinfo->GetStudiomodel(mod);
+    if (!hdr || hdr->numbones <= 0 || hdr->numhitboxsets <= 0) return 0;
+
+    int hitboxSet = 0;
+    if (s_offset_m_nHitboxSet >= 0)
+    {
+        int rawSet = *(const int *)((const char *)baseEnt + s_offset_m_nHitboxSet);
+        if (rawSet >= 0 && rawSet < hdr->numhitboxsets)
+            hitboxSet = rawSet;
+    }
+
+    const mstudiohitboxset_t *set = hdr->pHitboxSet(hitboxSet);
+    if (!set || set->numhitboxes <= 0) return 0;
+
+    int nBoxes = set->numhitboxes;
+    if (nBoxes > 64) nBoxes = 64;
+
+    InsHitboxDesc descs[64];
+    for (int i = 0; i < nBoxes; i++)
+    {
+        const mstudiobbox_t *hb = set->pHitbox(i);
+        descs[i].bone = hb->bone;
+        descs[i].group = hb->group;
+        descs[i].bbmin[0] = hb->bbmin.x;
+        descs[i].bbmin[1] = hb->bbmin.y;
+        descs[i].bbmin[2] = hb->bbmin.z;
+        descs[i].bbmax[0] = hb->bbmax.x;
+        descs[i].bbmax[1] = hb->bbmax.y;
+        descs[i].bbmax[2] = hb->bbmax.z;
+        descs[i].boneName = (hb->bone >= 0 && hb->bone < hdr->numbones)
+                          ? hdr->pBone(hb->bone)->pszName() : 0;
+    }
+
+    int selIdx[INS_HITBOX_AIM_MAX_POINTS];
+    int selCount = InsSelectAimHitboxes(descs, nBoxes, selIdx);
+    if (selCount <= 0) return 0;
+
+    void **vtable = *(void ***)baseEnt;
+    if (!vtable) return 0;
+#ifdef _LINUX
+    const int boneSlot = INS_LINUX_GET_BONE_TRANSFORM_SLOT;
+#else
+    const int boneSlot = INSBOTS_WIN_GET_BONE_TRANSFORM_SLOT;
+#endif
+    InsGetBoneTransformFn getBoneTransform = (InsGetBoneTransformFn)vtable[boneSlot];
+    if (!getBoneTransform) return 0;
+
+    const float originArr[3] = { origin.x, origin.y, origin.z };
+    float emitted[INS_HITBOX_AIM_MAX_POINTS][3];
+    int count = 0;
+
+    for (int i = 0; i < selCount && count < maxPoints && count < INS_HITBOX_AIM_MAX_POINTS; i++)
+    {
+        const InsHitboxDesc &desc = descs[selIdx[i]];
+        if (desc.bone < 0 || desc.bone >= hdr->numbones) continue;
+
+        matrix3x4_t boneMat;
+        InsInitBoneMatrixSentinel(boneMat.m_flMatVal);
+        getBoneTransform(baseEnt, desc.bone, &boneMat);
+
+        float worldPt[3];
+        if (!InsTransformHitboxCenter(desc.bbmin, desc.bbmax, boneMat.m_flMatVal, worldPt))
+            continue;
+        if (!InsHitboxPointIsValid(worldPt, originArr))
+            continue;
+        if (InsHitboxPointIsDuplicate(worldPt, emitted, count))
+            continue;
+
+        emitted[count][0] = worldPt[0];
+        emitted[count][1] = worldPt[1];
+        emitted[count][2] = worldPt[2];
+        points[count] = Vector(worldPt[0], worldPt[1], worldPt[2]);
+        count++;
+    }
+
+    static bool s_loggedHitboxOk = false;
+    if (count > 0 && !s_loggedHitboxOk)
+    {
+        s_loggedHitboxOk = true;
+        Msg("[insbots] Hitbox aim active (set=%d, points=%d, first=(%.1f,%.1f,%.1f), origin=(%.1f,%.1f,%.1f))\n",
+            hitboxSet, count,
+            points[0].x, points[0].y, points[0].z,
+            origin.x, origin.y, origin.z);
+    }
+
+    return count;
+}
+
 static int BuildEnemyTargetPoints(edict_t *target, const Vector &origin,
                                   Vector *points, int maxPoints)
 {
     if (!points || maxPoints <= 0) return 0;
+
+    int hitboxCount = BuildHitboxTargetPoints(target, origin, points, maxPoints);
+    if (hitboxCount > 0) return hitboxCount;
 
     float top = 72.0f; // standing INS player hull height
     if (target && playerinfomanager)

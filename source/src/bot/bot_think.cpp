@@ -290,6 +290,7 @@ void CInsBot::ThinkDeadReset(float now)
     m_classSetupSent = false;
     m_nextReinforcePulse = 0.0f;
     m_enemyIndex = 0;
+    m_hasEnemyLastAimPos = false;
     m_vehicleEnemyIndex = 0;
     m_vehicleLastSeen = 0.0f;
     // A steering episode must not survive into the next life.
@@ -692,7 +693,10 @@ void CInsBot::ThinkAlive()
 
     // ---------------- enemy scan (10 Hz) ----------------
     if (!insbot_detect.GetBool() && m_enemyIndex)
+    {
         m_enemyIndex = 0;   // detection disabled: drop any tracked target immediately
+        m_hasEnemyLastAimPos = false;
+    }
     if (now >= m_nextEnemyScan)
     {
         m_nextEnemyScan = now + 0.1f;
@@ -703,6 +707,7 @@ void CInsBot::ThinkAlive()
             {
                 m_enemyIndex = e;
                 m_enemySeenTime = now;
+                m_hasEnemyLastAimPos = false;
                 Say(VOX_ENGAGE);        // "engaging / open fire"
                 if (insbot_debug.GetBool())
                 {
@@ -724,6 +729,7 @@ void CInsBot::ThinkAlive()
         else if (m_enemyIndex && now - m_enemyLastSeen > insbot_lose_time.GetFloat())
         {
             m_enemyIndex = 0;   // lost them: stop tracking/aiming (kills "ghost" aim)
+            m_hasEnemyLastAimPos = false;
         }
     }
 
@@ -921,6 +927,7 @@ void CInsBot::ThinkAlive()
                                   ? playerinfomanager->GetPlayerInfo(defeatedEdict) : 0;
         bool confirmedKill = defeatedInfo && defeatedInfo->IsDead();
         m_enemyIndex = 0;
+        m_hasEnemyLastAimPos = false;
         m_hearUntil = 0; m_nextHearTime = 0;   // stop chasing the last footstep origin
         Say(VOX_CLEAR);            // target eliminated / no longer valid: "clear"
         if (confirmedKill && HasSniperLoadout() && m_haveSniperSpot)
@@ -1105,6 +1112,8 @@ void CInsBot::ThinkAlive()
             {
                 m_enemyLastSeen = now;
                 m_enemyLastPos = livePos;
+                m_enemyLastAimPos = liveTarget;
+                m_hasEnemyLastAimPos = true;
                 // keep the team radio updated only while actually seen
                 IntelReport(m_info->GetTeamIndex(), m_enemyIndex, livePos, now);
                 if (m_squadLeaderIndex > 0)
@@ -1114,9 +1123,12 @@ void CInsBot::ThinkAlive()
             }
         }
 
-        // aim at the live target only while visible; otherwise look at the last
-        // known spot (no wall-tracking -> no "ghost" aiming through walls)
-        Vector target = losNow ? liveTarget : (m_enemyLastPos + Vector(0, 0, 45));
+        // aim at the live target only while visible; otherwise hold the last
+        // resolved aim point (or standing-chest origin fallback before any
+        // live point was recorded) so bots hold exact crouch/prone/lean angles
+        Vector target = losNow
+            ? liveTarget
+            : (m_hasEnemyLastAimPos ? m_enemyLastAimPos : (m_enemyLastPos + Vector(0, 0, 45)));
         if (suppressCombat)
         {
             // Suppression: override the aim target to the covering-fire marker.
@@ -1145,7 +1157,11 @@ void CInsBot::ThinkAlive()
             fireLosNow = FindShootableTargetPoint(ee, livePos, true,
                                                   crouchedTarget);
             if (fireLosNow)
+            {
                 target = crouchedTarget;
+                m_enemyLastAimPos = crouchedTarget;
+                m_hasEnemyLastAimPos = true;
+            }
             if (!fireLosNow)
             {
                 m_crouchFireUntil = 0.0f;

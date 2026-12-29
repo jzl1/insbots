@@ -78,6 +78,7 @@ int s_offset_angEyeAngles1 = -1;
 int s_offset_m_hActiveWeapon = -1;
 int s_offset_m_iClip1 = -1;
 int s_offset_m_CollisionGroup = -1;
+int s_offset_m_nHitboxSet = -1;
 int s_offset_m_hMyWeapons = -1;
 int s_offset_m_flNextPrimaryAttack = -1;
 int s_offset_m_flNextSecondaryAttack = -1;
@@ -165,6 +166,7 @@ CfgVar insbot_target_vehicles("target_vehicles", "2", "bot anti-vehicle policy: 
 CfgVar insbot_reaction("reaction", "0.6", "reaction delay before firing (s)");
 CfgVar insbot_aim_error("aim_error", "4.0", "aim error in degrees (0=perfect)");
 CfgVar insbot_aim_speed("aim_speed", "260", "max aim turn speed (deg/s)");
+CfgVar insbot_hitbox_aim("hitbox_aim", "1", "aim at enemy player hitboxes (chest/head/lower torso) with automatic Z-offset fallback (0=legacy hull Z-offsets)");
 CfgVar insbot_burst_time("burst_time", "0.30", "firing burst length (s)");
 CfgVar insbot_burst_pause("burst_pause", "0.45", "pause between bursts (s)");
 CfgVar insbot_move_speed("move_speed", "400", "movement input magnitude");
@@ -918,7 +920,7 @@ public:
             ServerClass *pClass = server->GetAllServerClasses();
             while (pClass)
             {
-                if (strcmp(pClass->GetName(), "CBasePlayer") == 0 || strcmp(pClass->GetName(), "CBaseCombatCharacter") == 0 || strcmp(pClass->GetName(), "CBaseEntity") == 0 || strcmp(pClass->GetName(), "CINSPlayer") == 0)
+                if (strcmp(pClass->GetName(), "CBasePlayer") == 0 || strcmp(pClass->GetName(), "CBaseCombatCharacter") == 0 || strcmp(pClass->GetName(), "CBaseAnimating") == 0 || strcmp(pClass->GetName(), "CBaseEntity") == 0 || strcmp(pClass->GetName(), "CINSPlayer") == 0)
                 {
                     int offset = FindSendPropOffset(pClass->m_pTable, "m_flNextAttack");
                     if (offset >= 0 && s_offset_flNextAttack == -1)
@@ -938,6 +940,13 @@ public:
                     {
                         s_offset_m_CollisionGroup = offset;
                         Msg("[insbots] Found m_CollisionGroup at offset %d\n", offset);
+                    }
+
+                    offset = FindSendPropOffset(pClass->m_pTable, "m_nHitboxSet");
+                    if (offset >= 0 && s_offset_m_nHitboxSet == -1)
+                    {
+                        s_offset_m_nHitboxSet = offset;
+                        Msg("[insbots] Found m_nHitboxSet at offset %d\n", offset);
                     }
                 }
                 
@@ -1055,6 +1064,9 @@ public:
             if (s_offset_m_CollisionGroup >= 0 && s_offset_m_CollisionGroup != INS_LINUX_M_COLLISION_GROUP)
                 Msg("[insbots] WARNING: Linux m_CollisionGroup SendProp=%d, audited=%d\n",
                     s_offset_m_CollisionGroup, INS_LINUX_M_COLLISION_GROUP);
+            if (s_offset_m_nHitboxSet >= 0 && s_offset_m_nHitboxSet != INS_LINUX_M_N_HITBOX_SET)
+                Msg("[insbots] WARNING: Linux m_nHitboxSet SendProp=%d, audited=%d\n",
+                    s_offset_m_nHitboxSet, INS_LINUX_M_N_HITBOX_SET);
             if (s_offset_m_hActiveWeapon >= 0 && s_offset_m_hActiveWeapon != INS_LINUX_M_H_ACTIVE_WEAPON)
                 Msg("[insbots] WARNING: Linux m_hActiveWeapon SendProp=%d, audited=%d\n",
                     s_offset_m_hActiveWeapon, INS_LINUX_M_H_ACTIVE_WEAPON);
@@ -1096,6 +1108,7 @@ public:
             s_offset_angEyeAngles0 = INS_LINUX_M_ANG_EYE_ANGLES_0;
             s_offset_angEyeAngles1 = INS_LINUX_M_ANG_EYE_ANGLES_1;
             s_offset_m_CollisionGroup = INS_LINUX_M_COLLISION_GROUP;
+            s_offset_m_nHitboxSet = INS_LINUX_M_N_HITBOX_SET;
             s_offset_m_hMyWeapons = INS_LINUX_M_H_MY_WEAPONS;
             s_offset_m_hActiveWeapon = INS_LINUX_M_H_ACTIVE_WEAPON;
             s_offset_m_iClip1 = INS_LINUX_M_I_CLIP;

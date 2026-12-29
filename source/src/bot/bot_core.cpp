@@ -224,6 +224,8 @@ bool CInsBot::Create(const char *nameOrNull, int teamSlot, int requestedTeamArg,
     m_classSetupSent = false;
     m_nextReinforcePulse = 0.0f;
     m_enemyIndex = 0;
+    m_enemyLastAimPos = Vector(0, 0, 0);
+    m_hasEnemyLastAimPos = false;
     m_vehicleEnemyIndex = 0;
     m_nextVehicleScan = 0.0f;
     m_vehicleSeenTime = 0.0f;

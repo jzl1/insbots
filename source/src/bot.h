@@ -376,6 +376,8 @@ private:
     Vector   m_vecLastOrigin;     // to detect being stuck
     float    m_flOldNextAttack;   // to spoof RunNullCommand
     Vector m_enemyLastPos;
+    Vector m_enemyLastAimPos;   // last resolved live aim point (held during lose_time)
+    bool   m_hasEnemyLastAimPos;
     float  m_nextEnemyScan;
     float  m_nextVehicleScan;     // 10 Hz vehicle threat scan
     float  m_fireStateEnd;     // burst/pause timer
