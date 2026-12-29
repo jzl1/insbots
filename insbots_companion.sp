@@ -36,10 +36,23 @@ int   g_iCoverFireMarkerAnchor[MAXPLAYERS + 1];
 Handle g_hCoverFireMarkerTimer[MAXPLAYERS + 1];
 float  g_flCoverFireEndTime[MAXPLAYERS + 1];
 float  g_fCoverFireTarget[MAXPLAYERS + 1][3];
+float  g_flCoverFireLastScale[MAXPLAYERS + 1];
 int    g_iDefendMarker[MAXPLAYERS + 1];
 int    g_iDefendMarkerAnchor[MAXPLAYERS + 1];
 Handle g_hDefendMarkerTimer[MAXPLAYERS + 1];
 float  g_fDefendMarkerTarget[MAXPLAYERS + 1][3];
+float  g_flDefendLastScale[MAXPLAYERS + 1];
+
+// O(1) reverse map: entity index -> visible-to-client index (for SetTransmit).
+int    g_iEntityVisibleTo[2049];
+
+// Cached map-static CINSSquad entrefs per engine team (1..2).
+int    g_iSquadEntRefs[3][8];
+int    g_iSquadEntCount[3];
+bool   g_bSquadEntCacheReady;
+int    g_iOff_SquadTeam = -1;
+int    g_iOff_SquadSlots = -1;
+int    g_iOff_SquadPlayerSlots = -1;
 
 // ============================================================================
 // 3. Slot Requester State & ConVars (Configurable)
@@ -76,6 +89,7 @@ public void OnPluginStart()
     HookEvent("player_spawn", Event_PlayerSpawn, EventHookMode_Post);
     HookEvent("player_death", Event_PlayerDeath, EventHookMode_Post);
     HookEvent("player_team", Event_PlayerTeam, EventHookMode_Post);
+    HookEventEx("round_reset", Event_RoundReset, EventHookMode_PostNoCopy);
 
     RegServerCmd("insbot_squad_recruit", Command_SquadRecruit, "Bridge for squad recruitment notifications");
     RegServerCmd("insbot_squad_leader_down", Command_SquadLeaderDown, "Bridge for leader-down notification");
@@ -91,6 +105,43 @@ public void OnPluginStart()
     {
         g_iPendingReservedSlot[c] = -1;
         g_iPendingReservedTeam[c] = -1;
+        g_iSquadSprite[c] = INVALID_ENT_REFERENCE;
+        g_iCoverFireMarker[c] = INVALID_ENT_REFERENCE;
+        g_iCoverFireMarkerAnchor[c] = INVALID_ENT_REFERENCE;
+        g_iDefendMarker[c] = INVALID_ENT_REFERENCE;
+        g_iDefendMarkerAnchor[c] = INVALID_ENT_REFERENCE;
+    }
+    for (int e = 0; e <= 2048; e++) g_iEntityVisibleTo[e] = 0;
+    g_bSquadEntCacheReady = false;
+    ServerCommand("insbot unreserve_all");
+}
+
+public void Event_RoundReset(Event event, const char[] name, bool dontBroadcast)
+{
+    g_bSquadEntCacheReady = false;
+    for (int e = 0; e <= 2048; e++) g_iEntityVisibleTo[e] = 0;
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        KillGlowTimer(i);
+        g_iSquadSprite[i] = INVALID_ENT_REFERENCE;
+        if (g_hCoverFireMarkerTimer[i] != INVALID_HANDLE)
+        {
+            KillTimer(g_hCoverFireMarkerTimer[i]);
+            g_hCoverFireMarkerTimer[i] = INVALID_HANDLE;
+        }
+        g_iCoverFireMarker[i] = INVALID_ENT_REFERENCE;
+        g_iCoverFireMarkerAnchor[i] = INVALID_ENT_REFERENCE;
+        g_flCoverFireEndTime[i] = 0.0;
+        if (g_hDefendMarkerTimer[i] != INVALID_HANDLE)
+        {
+            KillTimer(g_hDefendMarkerTimer[i]);
+            g_hDefendMarkerTimer[i] = INVALID_HANDLE;
+        }
+        g_iDefendMarker[i] = INVALID_ENT_REFERENCE;
+        g_iDefendMarkerAnchor[i] = INVALID_ENT_REFERENCE;
+        // Match C++ round_reset reservation clearing.
+        g_iPendingReservedSlot[i] = -1;
+        g_iPendingReservedTeam[i] = -1;
     }
 }
 
@@ -98,12 +149,13 @@ public void OnClientPutInServer(int client)
 {
     if (client > 0 && !IsFakeClient(client))
     {
-        CreateTimer(5.0, Timer_AutoBindComms, client, TIMER_FLAG_NO_MAPCHANGE);
+        CreateTimer(5.0, Timer_AutoBindComms, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
     }
 }
 
-public Action Timer_AutoBindComms(Handle timer, any client)
+public Action Timer_AutoBindComms(Handle timer, any userid)
 {
+    int client = GetClientOfUserId(userid);
     if (client > 0 && IsClientInGame(client) && !IsFakeClient(client))
     {
         ClientCommand(client, "bind F2 sm_slotrequest");
@@ -114,20 +166,25 @@ public Action Timer_AutoBindComms(Handle timer, any client)
 }
 public void OnMapStart()
 {
+    g_bSquadEntCacheReady = false;
+    g_iSquadEntCount[0] = g_iSquadEntCount[1] = g_iSquadEntCount[2] = 0;
+    for (int e = 0; e <= 2048; e++) g_iEntityVisibleTo[e] = 0;
     for (int i = 1; i <= MaxClients; i++)
     {
         g_bSquadActive[i] = false;
-        g_iSquadSprite[i] = 0;
+        g_iSquadSprite[i] = INVALID_ENT_REFERENCE;
         g_iBotSquadLeader[i] = 0;
         g_hGlowTimer[i] = INVALID_HANDLE;
         g_bHasWaypoint[i] = false;
-        g_iCoverFireMarker[i] = 0;
-        g_iCoverFireMarkerAnchor[i] = 0;
+        g_iCoverFireMarker[i] = INVALID_ENT_REFERENCE;
+        g_iCoverFireMarkerAnchor[i] = INVALID_ENT_REFERENCE;
         g_hCoverFireMarkerTimer[i] = INVALID_HANDLE;
         g_flCoverFireEndTime[i] = 0.0;
-        g_iDefendMarker[i] = 0;
-        g_iDefendMarkerAnchor[i] = 0;
+        g_flCoverFireLastScale[i] = 0.0;
+        g_iDefendMarker[i] = INVALID_ENT_REFERENCE;
+        g_iDefendMarkerAnchor[i] = INVALID_ENT_REFERENCE;
         g_hDefendMarkerTimer[i] = INVALID_HANDLE;
+        g_flDefendLastScale[i] = 0.0;
         g_iPendingReservedSlot[i] = -1;
         g_iPendingReservedTeam[i] = -1;
     }
@@ -145,11 +202,16 @@ public void OnMapStart()
     UpdateVersions();
 }
 
-public Action Timer_DrawBeamRing(Handle timer, any bot)
+public Action Timer_DrawBeamRing(Handle timer, any userid)
 {
-    if (bot <= 0 || bot > MaxClients || !IsClientInGame(bot) || !IsPlayerAlive(bot))
+    int bot = GetClientOfUserId(userid);
+    if (bot <= 0 || bot > MaxClients)
+        return Plugin_Stop;
+
+    if (!IsClientInGame(bot) || !IsPlayerAlive(bot))
     {
         g_hGlowTimer[bot] = INVALID_HANDLE;
+        RemoveGlowOutline(bot);
         return Plugin_Stop;
     }
 
@@ -157,28 +219,24 @@ public Action Timer_DrawBeamRing(Handle timer, any bot)
     if (leader <= 0 || !IsClientInGame(leader) || !g_bSquadActive[leader])
     {
         g_hGlowTimer[bot] = INVALID_HANDLE;
+        RemoveGlowOutline(bot);
         return Plugin_Stop;
     }
 
-    // Option B: attached env_sprite (billboard glow dot) parented to the bot.
-    // Created once, follows automatically, only visible to the leader via TE-free
-    // entity transmission control (SetTransmit hook).
-    if (g_iSquadSprite[bot] <= 0 || !IsValidEntity(g_iSquadSprite[bot]))
+    int curEnt = EntRefToEntIndex(g_iSquadSprite[bot]);
+    if (curEnt <= 0 || !IsValidEntity(curEnt))
     {
         float pos[3];
         GetClientAbsOrigin(bot, pos);
-        pos[2] += 72.0;  // above head
+        pos[2] += 72.0;
 
-        // Fix B: set ALL keyvalues BEFORE DispatchSpawn. Keyvalues applied after
-        // spawn are ignored, so the sprite previously spawned with no model and
-        // rendered invisible.
         int ent = CreateEntityByName("env_sprite");
         if (ent > 0)
         {
             DispatchKeyValue(ent, "model", "sprites/glow01.spr");
             DispatchKeyValue(ent, "rendercolor", "0 255 200");
             DispatchKeyValue(ent, "renderamt", "200");
-            DispatchKeyValue(ent, "rendermode", "5");  // kRenderTransAdd
+            DispatchKeyValue(ent, "rendermode", "5");
             DispatchKeyValue(ent, "scale", "0.35");
             DispatchKeyValue(ent, "spawnflags", "1");
 
@@ -189,10 +247,15 @@ public Action Timer_DrawBeamRing(Handle timer, any bot)
 
                 SetVariantString("!activator");
                 AcceptEntityInput(ent, "SetParent", bot);
-                g_iSquadSprite[bot] = ent;
+                g_iSquadSprite[bot] = EntIndexToEntRef(ent);
+                if (ent <= 2048) g_iEntityVisibleTo[ent] = leader;
                 SDKHook(ent, SDKHook_SetTransmit, Hook_SpriteSetTransmit);
             }
         }
+    }
+    else if (curEnt <= 2048)
+    {
+        g_iEntityVisibleTo[curEnt] = leader;
     }
 
     return Plugin_Continue;
@@ -213,6 +276,8 @@ public void OnClientDisconnect(int client)
 {
     if (client > 0 && client <= MaxClients)
     {
+        RemoveGlowOutline(client);
+        g_iBotSquadLeader[client] = 0;
         RemoveCoveringFireMarker(client);
         RemoveDefendMarker(client);
         if (g_bSquadActive[client])
@@ -225,6 +290,7 @@ public void OnClientDisconnect(int client)
         {
             ServerCommand("insbot unreserve %d %d",
                 g_iPendingReservedTeam[client], g_iPendingReservedSlot[client]);
+            ServerExecute();
             g_iPendingReservedSlot[client] = -1;
             g_iPendingReservedTeam[client] = -1;
         }
@@ -285,15 +351,16 @@ void AttachSquadGlow(int bot, int leader)
 
     if (!IsPlayerAlive(bot))
     {
-        CreateTimer(0.3, Timer_DelayedAttach, bot, TIMER_FLAG_NO_MAPCHANGE);
+        CreateTimer(0.3, Timer_DelayedAttach, GetClientUserId(bot), TIMER_FLAG_NO_MAPCHANGE);
         return;
     }
 
     SetGlowOutline(bot);
 }
 
-public Action Timer_DelayedAttach(Handle timer, any bot)
+public Action Timer_DelayedAttach(Handle timer, any userid)
 {
+    int bot = GetClientOfUserId(userid);
     if (bot > 0 && bot <= MaxClients && IsClientInGame(bot) && IsPlayerAlive(bot))
     {
         int leader = g_iBotSquadLeader[bot];
@@ -317,12 +384,8 @@ void SetGlowOutline(int bot)
     if (bot <= 0 || bot > MaxClients || !IsClientInGame(bot) || !IsPlayerAlive(bot))
         return;
 
-    // Kill any existing timer first, then spawn the sprite
     KillGlowTimer(bot);
-
-    // Timer creates the sprite on first tick (bot may not be alive yet), then
-    // just monitors validity. Sprite visibility is controlled by SetTransmit hook.
-    g_hGlowTimer[bot] = CreateTimer(0.4, Timer_DrawBeamRing, bot, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+    g_hGlowTimer[bot] = CreateTimer(0.5, Timer_DrawBeamRing, GetClientUserId(bot), TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 }
 
 void KillGlowTimer(int bot)
@@ -340,17 +403,50 @@ void RemoveGlowOutline(int bot)
         return;
     KillGlowTimer(bot);
 
-    // Delete the attached sprite entity if it exists
-    if (g_iSquadSprite[bot] > 0 && IsValidEntity(g_iSquadSprite[bot]))
+    int ent = EntRefToEntIndex(g_iSquadSprite[bot]);
+    g_iSquadSprite[bot] = INVALID_ENT_REFERENCE;
+    if (ent > 0 && IsValidEntity(ent))
     {
-        int ent = g_iSquadSprite[bot];
-        g_iSquadSprite[bot] = 0;
-        AcceptEntityInput(ent, "Kill");   // Fix M-1: Kill alone; RemoveEdict here caused a double-free
+        if (ent <= 2048) g_iEntityVisibleTo[ent] = 0;
+        SDKUnhook(ent, SDKHook_SetTransmit, Hook_SpriteSetTransmit);
+        AcceptEntityInput(ent, "Kill");
     }
-    else
+}
+
+void EnsureSquadEntCache()
+{
+    InitSquadOffsets();
+    if (g_bSquadEntCacheReady)
     {
-        g_iSquadSprite[bot] = 0;
+        // Verify cached entrefs are still valid; rebuild if any went stale.
+        bool ok = true;
+        for (int t = 1; t <= 2 && ok; t++)
+        {
+            for (int k = 0; k < g_iSquadEntCount[t]; k++)
+            {
+                if (EntRefToEntIndex(g_iSquadEntRefs[t][k]) <= 0) { ok = false; break; }
+            }
+        }
+        if (ok && (g_iSquadEntCount[1] > 0 || g_iSquadEntCount[2] > 0))
+            return;
     }
+
+    g_iSquadEntCount[0] = g_iSquadEntCount[1] = g_iSquadEntCount[2] = 0;
+    int maxEnt = GetMaxEntities();
+    for (int i = 1; i <= maxEnt; i++)
+    {
+        if (!IsValidEntity(i)) continue;
+        char classname[64];
+        if (!GetEntityNetClass(i, classname, sizeof(classname))) continue;
+        if (!StrEqual(classname, "CINSSquad")) continue;
+
+        int team = GetEntData(i, g_iOff_SquadTeam, 4);
+        if (team >= 1 && team <= 2 && g_iSquadEntCount[team] < 8)
+        {
+            g_iSquadEntRefs[team][g_iSquadEntCount[team]++] = EntIndexToEntRef(i);
+        }
+    }
+    g_bSquadEntCacheReady = (g_iSquadEntCount[1] > 0 || g_iSquadEntCount[2] > 0);
 }
 
 int FindPlayerSquad(int client)
@@ -359,42 +455,32 @@ int FindPlayerSquad(int client)
         return -1;
 
     int reqTeam = GetClientTeam(client);
-    if (reqTeam < 1)
+    if (reqTeam < 1 || reqTeam > 2)
         return -1;
 
+    EnsureSquadEntCache();
     int firstTeamSquad = -1;
 
-    for (int i = 1; i <= GetMaxEntities(); i++)
+    for (int k = 0; k < g_iSquadEntCount[reqTeam]; k++)
     {
-        if (!IsValidEntity(i)) continue;
+        int i = EntRefToEntIndex(g_iSquadEntRefs[reqTeam][k]);
+        if (i <= 0 || !IsValidEntity(i)) continue;
 
-        char classname[64];
-        if (!GetEntityNetClass(i, classname, sizeof(classname))) continue;
+        if (firstTeamSquad == -1)
+            firstTeamSquad = i;
 
-        if (StrEqual(classname, "CINSSquad"))
+        for (int s = 0; s < 8; s++)
         {
-            int team = GetEntData(i, 860, 4);
-            if (team != reqTeam) continue;
-
-            if (firstTeamSquad == -1)
-                firstTeamSquad = i;
-
-            for (int s = 0; s < 8; s++)
+            int playerId = GetEntData(i, g_iOff_SquadPlayerSlots + (s * 4), 4);
+            if (playerId != 0 && playerId != -1)
             {
-                int playerId = GetEntData(i, 1024 + (s * 4), 4);
-                if (playerId != 0 && playerId != -1)
-                {
-                    int ent = playerId & 0xFFF;
-                    if (ent == client)
-                    {
-                        return i;
-                    }
-                }
+                if ((playerId & 0xFFF) == client)
+                    return i;
             }
         }
     }
 
-    LogMessage("[InsBots Companion] FindPlayerSquad FALLBACK for client %d — not enrolled in any squad entity's m_iPlayerSlots.", client);
+    LogMessage("[InsBots Companion] FindPlayerSquad FALLBACK for client %d -- not enrolled in any squad entity's m_iPlayerSlots.", client);
     return firstTeamSquad;
 }
 
@@ -473,21 +559,22 @@ public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast
 
         if (g_bSquadActive[client])
         {
-            CreateTimer(0.2, Timer_ReapplyLeader, client, TIMER_FLAG_NO_MAPCHANGE);
+            CreateTimer(0.2, Timer_ReapplyLeader, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
         }
         else if (g_iBotSquadLeader[client] > 0)
         {
             int leader = g_iBotSquadLeader[client];
             if (leader > 0 && IsClientInGame(leader) && g_bSquadActive[leader])
             {
-                CreateTimer(0.3, Timer_DelayedAttach, client, TIMER_FLAG_NO_MAPCHANGE);
+                CreateTimer(0.3, Timer_DelayedAttach, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
             }
         }
     }
 }
 
-public Action Timer_ReapplyLeader(Handle timer, any client)
+public Action Timer_ReapplyLeader(Handle timer, any userid)
 {
+    int client = GetClientOfUserId(userid);
     if (client > 0 && IsClientInGame(client) && g_bSquadActive[client])
     {
         PromoteClientToSquadLeader(client);
@@ -671,15 +758,11 @@ public bool TraceFilter_DontHitSelf(int entity, int contentsMask, any data)
 // Hide the squad sprite from everyone except the squad leader.
 public Action Hook_SpriteSetTransmit(int entity, int client)
 {
-    for (int i = 1; i <= MaxClients; i++)
+    if (entity > 0 && entity <= 2048)
     {
-        if (g_iSquadSprite[i] == entity)
-        {
-            int leader = g_iBotSquadLeader[i];
-            if (client == leader)
-                return Plugin_Continue;   // leader sees it
-            return Plugin_Handled;        // everyone else doesn't
-        }
+        int owner = g_iEntityVisibleTo[entity];
+        if (owner > 0)
+            return (client == owner) ? Plugin_Continue : Plugin_Handled;
     }
     return Plugin_Continue;
 }
@@ -751,19 +834,19 @@ void SpawnCoveringFireMarker(int client, const float target[3], float duration =
     {
         DispatchSpawn(anchor);
         TeleportEntity(anchor, pos, NULL_VECTOR, NULL_VECTOR);
-        g_iCoverFireMarkerAnchor[client] = anchor;
+        g_iCoverFireMarkerAnchor[client] = EntIndexToEntRef(anchor);
     }
 
-    // 1. Spawn 3D tactical attack marker entity on physical target surface (materials/hud/indicators/attack.vmt)
+    g_flCoverFireLastScale[client] = 0.30;
     int ent = CreateEntityByName("env_sprite");
     if (ent > 0)
     {
         DispatchKeyValue(ent, "model", "materials/hud/indicators/attack.vmt");
         DispatchKeyValue(ent, "rendercolor", "255 255 255");
         DispatchKeyValue(ent, "renderamt", "255");
-        DispatchKeyValue(ent, "rendermode", "2");          // kRenderTransTexture (translucent texture with alpha channel)
-        DispatchKeyValue(ent, "scale", "0.30");           // calibrated 64x128 tactical strike chevron
-        DispatchKeyValue(ent, "spawnflags", "1");         // SF_SPRITE_STARTON
+        DispatchKeyValue(ent, "rendermode", "2");
+        DispatchKeyValue(ent, "scale", "0.30");
+        DispatchKeyValue(ent, "spawnflags", "1");
 
         if (DispatchSpawn(ent))
         {
@@ -775,10 +858,10 @@ void SpawnCoveringFireMarker(int client, const float target[3], float duration =
                 AcceptEntityInput(ent, "SetParent", anchor);
             }
 
-            g_iCoverFireMarker[client] = ent;
+            g_iCoverFireMarker[client] = EntIndexToEntRef(ent);
+            if (ent <= 2048) g_iEntityVisibleTo[ent] = client;
             SDKHook(ent, SDKHook_SetTransmit, Hook_CoverFireMarkerSetTransmit);
 
-            // Visual beam pulse on mark placement (tactical red)
             if (g_iBeamModel > 0)
             {
                 TE_SetupBeamRingPoint(pos, 10.0, 60.0, g_iBeamModel, 0, 0, 15, 0.4, 4.0, 0.0, {255, 60, 60, 220}, 10, 0);
@@ -787,20 +870,16 @@ void SpawnCoveringFireMarker(int client, const float target[3], float duration =
         }
     }
 
-    // 2. Launch repeating 0.2s timer for duration tracking and automatic cleanup
-    g_hCoverFireMarkerTimer[client] = CreateTimer(0.1, Timer_UpdateCoveringFireMarker, GetClientUserId(client), TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+    g_hCoverFireMarkerTimer[client] = CreateTimer(0.25, Timer_UpdateCoveringFireMarker, GetClientUserId(client), TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 }
 
 public Action Hook_CoverFireMarkerSetTransmit(int entity, int client)
 {
-    for (int i = 1; i <= MaxClients; i++)
+    if (entity > 0 && entity <= 2048)
     {
-        if (g_iCoverFireMarker[i] == entity)
-        {
-            if (client == i)
-                return Plugin_Continue;   // Only squad leader sees the target marker
-            return Plugin_Handled;        // Hidden from enemies and other players
-        }
+        int owner = g_iEntityVisibleTo[entity];
+        if (owner > 0)
+            return (client == owner) ? Plugin_Continue : Plugin_Handled;
     }
     return Plugin_Continue;
 }
@@ -826,21 +905,23 @@ public Action Timer_UpdateCoveringFireMarker(Handle timer, any userid)
         return Plugin_Stop;
     }
 
-    // Dynamic distance scaling: keep tactical chevron constant HUD-like screen height
-    int ent = g_iCoverFireMarker[client];
+    int ent = EntRefToEntIndex(g_iCoverFireMarker[client]);
     if (ent > 0 && IsValidEntity(ent))
     {
         float eyePos[3];
         GetClientEyePosition(client, eyePos);
         float dist = GetVectorDistance(eyePos, g_fCoverFireTarget[client]);
 
-        // Base scale 0.30 at <=300 units; scales up linearly with distance
         float dynamicScale = 0.30 * (dist / 300.0);
         if (dynamicScale < 0.30) dynamicScale = 0.30;
         if (dynamicScale > 3.50) dynamicScale = 3.50;
 
-        SetVariantFloat(dynamicScale);
-        AcceptEntityInput(ent, "SetScale");
+        if (FloatAbs(dynamicScale - g_flCoverFireLastScale[client]) >= 0.02)
+        {
+            g_flCoverFireLastScale[client] = dynamicScale;
+            SetVariantFloat(dynamicScale);
+            AcceptEntityInput(ent, "SetScale");
+        }
     }
 
     return Plugin_Continue;
@@ -860,22 +941,21 @@ void RemoveCoveringFireMarker(int client, bool notifyEnded = false)
 
     g_flCoverFireEndTime[client] = 0.0;
 
-    if (g_iCoverFireMarker[client] > 0 && IsValidEntity(g_iCoverFireMarker[client]))
+    int ent = EntRefToEntIndex(g_iCoverFireMarker[client]);
+    g_iCoverFireMarker[client] = INVALID_ENT_REFERENCE;
+    if (ent > 0 && IsValidEntity(ent))
     {
-        int ent = g_iCoverFireMarker[client];
-        g_iCoverFireMarker[client] = 0;
+        if (ent <= 2048) g_iEntityVisibleTo[ent] = 0;
         SDKUnhook(ent, SDKHook_SetTransmit, Hook_CoverFireMarkerSetTransmit);
         AcceptEntityInput(ent, "Kill");
     }
-    g_iCoverFireMarker[client] = 0;
 
-    if (g_iCoverFireMarkerAnchor[client] > 0 && IsValidEntity(g_iCoverFireMarkerAnchor[client]))
+    int anchor = EntRefToEntIndex(g_iCoverFireMarkerAnchor[client]);
+    g_iCoverFireMarkerAnchor[client] = INVALID_ENT_REFERENCE;
+    if (anchor > 0 && IsValidEntity(anchor))
     {
-        int anchor = g_iCoverFireMarkerAnchor[client];
-        g_iCoverFireMarkerAnchor[client] = 0;
         AcceptEntityInput(anchor, "Kill");
     }
-    g_iCoverFireMarkerAnchor[client] = 0;
 
     if (IsClientInGame(client))
     {
@@ -914,18 +994,19 @@ void SpawnDefendMarker(int client, const float target[3])
     {
         DispatchSpawn(anchor);
         TeleportEntity(anchor, pos, NULL_VECTOR, NULL_VECTOR);
-        g_iDefendMarkerAnchor[client] = anchor;
+        g_iDefendMarkerAnchor[client] = EntIndexToEntRef(anchor);
     }
 
+    g_flDefendLastScale[client] = 0.35;
     int ent = CreateEntityByName("env_sprite");
     if (ent > 0)
     {
         DispatchKeyValue(ent, "model", "materials/hud/indicators/defend.vmt");
         DispatchKeyValue(ent, "rendercolor", "255 255 255");
         DispatchKeyValue(ent, "renderamt", "255");
-        DispatchKeyValue(ent, "rendermode", "2");          // kRenderTransTexture
+        DispatchKeyValue(ent, "rendermode", "2");
         DispatchKeyValue(ent, "scale", "0.35");
-        DispatchKeyValue(ent, "spawnflags", "1");         // SF_SPRITE_STARTON
+        DispatchKeyValue(ent, "spawnflags", "1");
 
         if (DispatchSpawn(ent))
         {
@@ -937,10 +1018,10 @@ void SpawnDefendMarker(int client, const float target[3])
                 AcceptEntityInput(ent, "SetParent", anchor);
             }
 
-            g_iDefendMarker[client] = ent;
+            g_iDefendMarker[client] = EntIndexToEntRef(ent);
+            if (ent <= 2048) g_iEntityVisibleTo[ent] = client;
             SDKHook(ent, SDKHook_SetTransmit, Hook_DefendMarkerSetTransmit);
 
-            // Visual beam pulse on mark placement (defensive cyan/blue)
             if (g_iBeamModel > 0)
             {
                 TE_SetupBeamRingPoint(pos, 10.0, 60.0, g_iBeamModel, 0, 0, 15, 0.4, 4.0, 0.0, {60, 180, 255, 220}, 10, 0);
@@ -949,19 +1030,16 @@ void SpawnDefendMarker(int client, const float target[3])
         }
     }
 
-    g_hDefendMarkerTimer[client] = CreateTimer(0.1, Timer_UpdateDefendMarker, GetClientUserId(client), TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+    g_hDefendMarkerTimer[client] = CreateTimer(0.25, Timer_UpdateDefendMarker, GetClientUserId(client), TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 }
 
 public Action Hook_DefendMarkerSetTransmit(int entity, int client)
 {
-    for (int i = 1; i <= MaxClients; i++)
+    if (entity > 0 && entity <= 2048)
     {
-        if (g_iDefendMarker[i] == entity)
-        {
-            if (client == i)
-                return Plugin_Continue;   // Only squad leader sees the defend marker
-            return Plugin_Handled;        // Hidden from others
-        }
+        int owner = g_iEntityVisibleTo[entity];
+        if (owner > 0)
+            return (client == owner) ? Plugin_Continue : Plugin_Handled;
     }
     return Plugin_Continue;
 }
@@ -979,8 +1057,7 @@ public Action Timer_UpdateDefendMarker(Handle timer, any userid)
         return Plugin_Stop;
     }
 
-    // Dynamic distance scaling: keep shield constant screen height
-    int ent = g_iDefendMarker[client];
+    int ent = EntRefToEntIndex(g_iDefendMarker[client]);
     if (ent > 0 && IsValidEntity(ent))
     {
         float eyePos[3];
@@ -991,8 +1068,12 @@ public Action Timer_UpdateDefendMarker(Handle timer, any userid)
         if (dynamicScale < 0.35) dynamicScale = 0.35;
         if (dynamicScale > 3.50) dynamicScale = 3.50;
 
-        SetVariantFloat(dynamicScale);
-        AcceptEntityInput(ent, "SetScale");
+        if (FloatAbs(dynamicScale - g_flDefendLastScale[client]) >= 0.02)
+        {
+            g_flDefendLastScale[client] = dynamicScale;
+            SetVariantFloat(dynamicScale);
+            AcceptEntityInput(ent, "SetScale");
+        }
     }
 
     return Plugin_Continue;
@@ -1004,27 +1085,26 @@ void RemoveDefendMarker(int client)
         return;
 
     if (g_hDefendMarkerTimer[client] != INVALID_HANDLE)
-     {
+    {
         KillTimer(g_hDefendMarkerTimer[client]);
         g_hDefendMarkerTimer[client] = INVALID_HANDLE;
     }
 
-    if (g_iDefendMarker[client] > 0 && IsValidEntity(g_iDefendMarker[client]))
+    int ent = EntRefToEntIndex(g_iDefendMarker[client]);
+    g_iDefendMarker[client] = INVALID_ENT_REFERENCE;
+    if (ent > 0 && IsValidEntity(ent))
     {
-        int ent = g_iDefendMarker[client];
-        g_iDefendMarker[client] = 0;
+        if (ent <= 2048) g_iEntityVisibleTo[ent] = 0;
         SDKUnhook(ent, SDKHook_SetTransmit, Hook_DefendMarkerSetTransmit);
         AcceptEntityInput(ent, "Kill");
     }
-    g_iDefendMarker[client] = 0;
 
-    if (g_iDefendMarkerAnchor[client] > 0 && IsValidEntity(g_iDefendMarkerAnchor[client]))
+    int anchor = EntRefToEntIndex(g_iDefendMarkerAnchor[client]);
+    g_iDefendMarkerAnchor[client] = INVALID_ENT_REFERENCE;
+    if (anchor > 0 && IsValidEntity(anchor))
     {
-        int anchor = g_iDefendMarkerAnchor[client];
-        g_iDefendMarkerAnchor[client] = 0;
         AcceptEntityInput(anchor, "Kill");
     }
-    g_iDefendMarkerAnchor[client] = 0;
 }
 
 public Action Command_SquadOrders(int client, int args)
@@ -1195,9 +1275,6 @@ public int SquadOrdersMenuHandler(Menu menu, MenuAction action, int client, int 
 // ============================================================================
 // Slot Requester Logic
 // ============================================================================
-int g_iOff_SquadTeam = -1;
-int g_iOff_SquadSlots = -1;
-int g_iOff_SquadPlayerSlots = -1;
 
 static void InitSquadOffsets()
 {
@@ -1222,25 +1299,16 @@ static int GetPlayerSquadSlotCode(int client)
         return -1;
 
     int reqTeam = GetClientTeam(client);
-    if (reqTeam < 1)
+    if (reqTeam < 1 || reqTeam > 2)
         return -1;
 
-    int myEnt = client; // SourceMod client index == entity index for players
-    InitSquadOffsets();
+    EnsureSquadEntCache();
+    int myEnt = client;
 
-    int squadIndex = 0;
-    for (int i = 1; i <= GetMaxEntities(); i++)
+    for (int squadIndex = 0; squadIndex < g_iSquadEntCount[reqTeam]; squadIndex++)
     {
-        if (!IsValidEntity(i))
-            continue;
-        char classname[64];
-        if (!GetEntityNetClass(i, classname, sizeof(classname)))
-            continue;
-        if (!StrEqual(classname, "CINSSquad"))
-            continue;
-
-        int team = GetEntData(i, g_iOff_SquadTeam, 4);
-        if (team != reqTeam)
+        int i = EntRefToEntIndex(g_iSquadEntRefs[reqTeam][squadIndex]);
+        if (i <= 0 || !IsValidEntity(i))
             continue;
 
         for (int s = 0; s < 8; s++)
@@ -1251,13 +1319,10 @@ static int GetPlayerSquadSlotCode(int client)
             if ((playerId & 0xFFF) == myEnt)
                 return 5 + squadIndex + (s * 4);
         }
-        squadIndex++;
     }
     return -1;
 }
 
-// Finds a fake client occupying the given (teamSlot, slotCode) seat.
-// Returns the client index, or 0 if the seat is empty or held by a human.
 static int FindBotInReservedSlot(int teamSlot, int slotCode)
 {
     if (slotCode < 5 || slotCode > 34)
@@ -1265,36 +1330,23 @@ static int FindBotInReservedSlot(int teamSlot, int slotCode)
 
     int squadIndex = (slotCode - 5) % 4;
     int seat = (slotCode - 5) / 4;
-    int wantTeam = (teamSlot == 0) ? 2 : 1; // teamSlot 0 -> engine team 2
+    int wantTeam = (teamSlot == 0) ? 2 : 1;
 
-    InitSquadOffsets();
-    int seen = 0;
-    for (int i = 1; i <= GetMaxEntities(); i++)
-    {
-        if (!IsValidEntity(i))
-            continue;
-        char classname[64];
-        if (!GetEntityNetClass(i, classname, sizeof(classname)))
-            continue;
-        if (!StrEqual(classname, "CINSSquad"))
-            continue;
-        if (GetEntData(i, g_iOff_SquadTeam, 4) != wantTeam)
-            continue;
-        if (seen != squadIndex)
-        {
-            seen++;
-            continue;
-        }
+    EnsureSquadEntCache();
+    if (squadIndex < 0 || squadIndex >= g_iSquadEntCount[wantTeam])
+        return 0;
 
-        int playerId = GetEntData(i, g_iOff_SquadPlayerSlots + (seat * 4), 4);
-        if (playerId == 0 || playerId == -1)
-            return 0;
+    int i = EntRefToEntIndex(g_iSquadEntRefs[wantTeam][squadIndex]);
+    if (i <= 0 || !IsValidEntity(i))
+        return 0;
 
-        int ent = playerId & 0xFFF;
-        if (ent > 0 && ent <= MaxClients && IsClientInGame(ent) && IsFakeClient(ent))
-            return ent;
-        return 0; // a human occupies it: not our problem
-    }
+    int playerId = GetEntData(i, g_iOff_SquadPlayerSlots + (seat * 4), 4);
+    if (playerId == 0 || playerId == -1)
+        return 0;
+
+    int ent = playerId & 0xFFF;
+    if (ent > 0 && ent <= MaxClients && IsClientInGame(ent) && IsFakeClient(ent))
+        return ent;
     return 0;
 }
 
@@ -1364,20 +1416,20 @@ void OpenSlotRequestMenu(int client)
     }
 
     int reqTeam = GetClientTeam(client);
-    if (reqTeam < 1)
+    if (reqTeam < 1 || reqTeam > 2)
     {
         PrintToChat(client, "%t", "Slot Request Need Team");
         return;
     }
 
-    InitSquadOffsets();
+    EnsureSquadEntCache();
+    int myTeamSlot = (reqTeam == 1) ? 1 : 0;
     Menu menu = new Menu(SlotRequestMenuHandler);
     char titleBuf[64];
     Format(titleBuf, sizeof(titleBuf), "%T", "Menu Select Class", client);
     menu.SetTitle(titleBuf);
 
     int availableRoleCount = 0;
-    int squadIndex = 0;
     bool roleAdded[8][32];
     for (int sq = 0; sq < 8; sq++)
     {
@@ -1387,18 +1439,12 @@ void OpenSlotRequestMenu(int client)
         }
     }
 
-    for (int i = 1; i <= GetMaxEntities(); i++)
+    for (int squadIndex = 0; squadIndex < g_iSquadEntCount[reqTeam]; squadIndex++)
     {
-        if (!IsValidEntity(i)) continue;
+        int i = EntRefToEntIndex(g_iSquadEntRefs[reqTeam][squadIndex]);
+        if (i <= 0 || !IsValidEntity(i)) continue;
 
-        char classname[64];
-        if (!GetEntityNetClass(i, classname, sizeof(classname))) continue;
-
-        if (StrEqual(classname, "CINSSquad"))
         {
-            int team = GetEntData(i, g_iOff_SquadTeam, 4);
-            if (team != reqTeam) continue;
-
             char squadName[32];
             GetSquadDisplayName(squadIndex, squadName, sizeof(squadName));
 
@@ -1417,7 +1463,6 @@ void OpenSlotRequestMenu(int client)
                 }
                 else
                 {
-                    // Empty slot is open for taking
                     isAvailable = true;
                 }
 
@@ -1427,7 +1472,8 @@ void OpenSlotRequestMenu(int client)
                     bool isReservedByOther = false;
                     for (int p = 1; p <= MaxClients; p++)
                     {
-                        if (p != client && g_iPendingReservedSlot[p] == code)
+                        if (p != client && g_iPendingReservedTeam[p] == myTeamSlot
+                            && g_iPendingReservedSlot[p] == code)
                         {
                             isReservedByOther = true;
                             break;
@@ -1455,7 +1501,6 @@ void OpenSlotRequestMenu(int client)
                     }
                 }
             }
-            squadIndex++;
         }
     }
 
@@ -1500,29 +1545,15 @@ public int SlotRequestMenuHandler(Menu menu, MenuAction action, int client, int 
                 return 0;
             }
 
-            InitSquadOffsets();
-            // Find matching squad entity
-            int squadIndex = 0;
+            EnsureSquadEntCache();
+            int myTeamSlot = (reqTeam == 1) ? 1 : 0;
             int squadEnt = -1;
-            for (int i = 1; i <= GetMaxEntities(); i++)
+            if (reqTeam >= 1 && reqTeam <= 2
+                && targetSquadIndex >= 0 && targetSquadIndex < g_iSquadEntCount[reqTeam])
             {
-                if (!IsValidEntity(i)) continue;
-                char classname[64];
-                if (!GetEntityNetClass(i, classname, sizeof(classname))) continue;
-
-                if (StrEqual(classname, "CINSSquad"))
-                {
-                    int team = GetEntData(i, g_iOff_SquadTeam, 4);
-                    if (team == reqTeam)
-                    {
-                        if (squadIndex == targetSquadIndex)
-                        {
-                            squadEnt = i;
-                            break;
-                        }
-                        squadIndex++;
-                    }
-                }
+                int candEnt = EntRefToEntIndex(g_iSquadEntRefs[reqTeam][targetSquadIndex]);
+                if (candEnt > 0 && IsValidEntity(candEnt))
+                    squadEnt = candEnt;
             }
 
             if (squadEnt == -1)
@@ -1531,7 +1562,6 @@ public int SlotRequestMenuHandler(Menu menu, MenuAction action, int client, int 
                 return 0;
             }
 
-            // Collect empty and bot-occupied slots for this role in the target squad
             int emptySlots[8];
             int emptyCount = 0;
             int botSlots[8];
@@ -1547,7 +1577,8 @@ public int SlotRequestMenuHandler(Menu menu, MenuAction action, int client, int 
                     bool isReservedByOther = false;
                     for (int p = 1; p <= MaxClients; p++)
                     {
-                        if (p != client && g_iPendingReservedSlot[p] == code)
+                        if (p != client && g_iPendingReservedTeam[p] == myTeamSlot
+                            && g_iPendingReservedSlot[p] == code)
                         {
                             isReservedByOther = true;
                             break;
@@ -1610,12 +1641,13 @@ public int SlotRequestMenuHandler(Menu menu, MenuAction action, int client, int 
                     g_iPendingReservedTeam[client] = -1;
                 }
 
-                // Reserve the slot code so insbots cannot re-fill it while the
-                // requester is still alive waiting for their next death.
+                // Reserve the slot code and flush Cbuf immediately so KickClient
+                // cannot race ahead of C++ recording the reservation.
                 g_iPendingReservedSlot[client] = magicNumber;
                 g_iPendingReservedTeam[client] = teamSlot;
                 ServerCommand("insbot reserve %d %d %d",
                     teamSlot, magicNumber, GetClientUserId(client));
+                ServerExecute();
 
                 if (targetBot > 0)
                 {

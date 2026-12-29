@@ -154,7 +154,7 @@ Vector CInsBot::LadderQueueStandPoint(const Vector &lip, int rank) const
 
 void CBotRoster::ResetLadderQueues()
 {
-    for (int i = 0; i < 10000; i++)
+    for (int i = 0; i < 1024; i++)
     {
         m_ladderQueues[i].ownerSlot = 0;
         m_ladderQueues[i].lastDirection = 0;
@@ -163,7 +163,7 @@ void CBotRoster::ResetLadderQueues()
 
 bool CBotRoster::IsLadderOwner(const CInsBot *bot, int ladderIdx) const
 {
-    if (!bot || ladderIdx < 0 || ladderIdx >= 10000) return false;
+    if (!bot || ladderIdx < 0 || ladderIdx >= 1024) return false;
     int slot = (int)(bot - m_bots);
     return slot >= 0 && slot < 64
         && m_ladderQueues[ladderIdx].ownerSlot == slot + 1;
@@ -171,7 +171,7 @@ bool CBotRoster::IsLadderOwner(const CInsBot *bot, int ladderIdx) const
 
 void CBotRoster::ReleaseLadder(CInsBot *bot, int ladderIdx, bool completed)
 {
-    if (!bot || ladderIdx < 0 || ladderIdx >= 10000) return;
+    if (!bot || ladderIdx < 0 || ladderIdx >= 1024) return;
     int slot = (int)(bot - m_bots);
     LadderQueueState &state = m_ladderQueues[ladderIdx];
     if (slot < 0 || slot >= 64 || state.ownerSlot != slot + 1) return;
@@ -185,7 +185,7 @@ bool CBotRoster::ClaimLadder(CInsBot *bot, int ladderIdx, bool up,
                              const Vector &pos)
 {
     if (!bot || ladderIdx < 0 || ladderIdx >= g_NavMesh.LadderCount()
-        || ladderIdx >= 10000 || !insbot_ladder_queue.GetBool())
+        || ladderIdx >= 1024 || !insbot_ladder_queue.GetBool())
         return true;
 
     LadderQueueState &state = m_ladderQueues[ladderIdx];
@@ -543,11 +543,11 @@ bool CInsBot::TraverseLadder(int fromArea, int toArea, float &fwd, float &side,
                m_name, ladderIdx);
     }
 
-    bool contactNow = ConfirmLadderContact(pos, nx, ny);
     bool shaftContinuity = m_ladderContactConfirmed
         && pos.z > ladder->bottom.z - 16.0f
         && pos.z < ladder->top.z + 40.0f
         && ladderDistSq < 96.0f * 96.0f;
+    bool contactNow = shaftContinuity ? true : ConfirmLadderContact(pos, nx, ny);
     if (!m_ladderContactConfirmed && contactNow)
     {
         m_ladderContactConfirmed = true;

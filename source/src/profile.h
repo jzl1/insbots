@@ -33,12 +33,22 @@ enum InsProfBucket
     INSPROF_BUCKET_COUNT
 };
 
+extern bool g_InsProfEnabled;
+
 class CInsProfTimer
 {
 public:
-    CInsProfTimer(int bucket);
-    ~CInsProfTimer();
+    CInsProfTimer(int bucket) : m_bucket(bucket), m_active(false)
+    {
+        if (g_InsProfEnabled) Start();
+    }
+    ~CInsProfTimer()
+    {
+        if (m_active) Stop();
+    }
 private:
+    void Start();
+    void Stop();
     CInsProfTimer(const CInsProfTimer &);
     CInsProfTimer &operator=(const CInsProfTimer &);
     int      m_bucket;
@@ -48,10 +58,27 @@ private:
 };
 
 bool InsProf_Active();
-void InsProf_SetEnabled(bool on);
-void InsProf_FrameBegin();
-void InsProf_FrameEnd();
-void InsProf_Tick();
+void InsProf_SetEnabledImpl(bool on);
+void InsProf_FrameBeginImpl();
+void InsProf_FrameEndImpl();
+void InsProf_TickImpl();
+
+inline void InsProf_SetEnabled(bool on)
+{
+    if (on != g_InsProfEnabled) InsProf_SetEnabledImpl(on);
+}
+inline void InsProf_FrameBegin()
+{
+    if (g_InsProfEnabled) InsProf_FrameBeginImpl();
+}
+inline void InsProf_FrameEnd()
+{
+    if (g_InsProfEnabled) InsProf_FrameEndImpl();
+}
+inline void InsProf_Tick()
+{
+    if (g_InsProfEnabled) InsProf_TickImpl();
+}
 
 #define INSPROF_CONCAT_(a, b) a##b
 #define INSPROF_CONCAT(a, b) INSPROF_CONCAT_(a, b)

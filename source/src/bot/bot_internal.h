@@ -199,6 +199,7 @@ int RandomIndex(int count);
 float xyd(const Vector &a, const Vector &b);
 bool CommandContainsToken(const char *command, const char *token);
 float DistanceToLineSegment(const Vector& p, const Vector& a, const Vector& b);
+float DistanceToLineSegmentSq(const Vector& p, const Vector& a, const Vector& b);
 float SignedAngleDiff(float a, float b);
 
 // ---- map-identity predicates (bot_util.cpp) --------------------------------
@@ -212,8 +213,34 @@ int  IntelFreshest(int team, float now, float maxAge, const Vector &listenerPos,
 void IntelReset();
 void HearingReset();
 void HearingFrameUpdate();
+void HitboxAim_ResetCaches();
+void Smoke_ResetCache();
 extern TeamIntel g_Intel[3];
 extern float     s_hearSpeed[66];
+
+// Once-per-frame snapshot of client slots 1..maxClients built by
+// HearingFrameUpdate() so perception, steering, body-grace, and recovery avoid
+// redundant PEntityOfEntIndex / GetPlayerInfo / GetAbsOrigin virtual calls.
+struct FramePlayerSnap
+{
+    bool           valid;      // connected, living play-team player with non-zero origin
+    bool           connected;
+    bool           alive;
+    bool           isBot;
+    int            team;
+    int            botSlot;    // 0..63 if insbots bot, else -1
+    edict_t       *edict;
+    IPlayerInfo   *info;
+    void          *baseEnt;
+    IHandleEntity *handle;
+    Vector         origin;
+    Vector         mins;
+    Vector         maxs;
+    float          speed;
+};
+extern FramePlayerSnap g_FramePlayers[66];
+extern int             g_FramePlayerMax;
+extern int             g_FramePlayerTick;
 
 // ---- loadout (bot_loadout.cpp) ---------------------------------------------
 int   GetTeamSlotForBotName(const char *name, int defaultSlot);

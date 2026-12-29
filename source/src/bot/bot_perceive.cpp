@@ -65,31 +65,46 @@ extern CfgVar                insbot_intel_time;
 
 Vector g_SmokeGrenades[64];
 int g_NumSmokeGrenades = 0;
+static float s_nextSmokeScanTime = 0.0f;
 
 TeamIntel g_Intel[3];
 
+void Smoke_ResetCache()
+{
+    g_NumSmokeGrenades = 0;
+    s_nextSmokeScanTime = 0.0f;
+}
+
 void UpdateSmokeGrenades()
 {
+    if (!gpGlobals || !engine) return;
+    float now = gpGlobals->curtime;
+    if (now >= 0.0f && now < s_nextSmokeScanTime && (s_nextSmokeScanTime - now) <= 1.0f)
+        return;
+    s_nextSmokeScanTime = now + 0.20f;   // 5 Hz (smoke blooms ~1.5s, lasts ~15-20s)
+
     g_NumSmokeGrenades = 0;
     for (int i = gpGlobals->maxClients + 1; i < gpGlobals->maxEntities; i++)
     {
         edict_t *e = engine->PEntityOfEntIndex(i);
         if (!e || e->IsFree()) continue;
-        
+
+        const char *cls = e->GetClassName();
+        if (!cls || (!strstr(cls, "Smoke") && !strstr(cls, "smoke")))
+        {
+            IServerUnknown *unk0 = e->GetUnknown();
+            IServerNetworkable *net0 = unk0 ? unk0->GetNetworkable() : 0;
+            cls = net0 ? net0->GetClassName() : 0;
+            if (!cls || (!strstr(cls, "Smoke") && !strstr(cls, "smoke")))
+                continue;
+        }
+
         IServerUnknown *unk = e->GetUnknown();
         if (!unk) continue;
-        
-        IServerNetworkable *net = unk->GetNetworkable();
-        if (!net) continue;
-        
-        const char *cls = net->GetClassName();
-        if (cls && (strstr(cls, "Smoke") || strstr(cls, "smoke") || strstr(cls, "SmokeGrenade")))
+        ICollideable *col = unk->GetCollideable();
+        if (col && g_NumSmokeGrenades < 64)
         {
-            ICollideable *col = unk->GetCollideable();
-            if (col && g_NumSmokeGrenades < 64)
-            {
-                g_SmokeGrenades[g_NumSmokeGrenades++] = col->GetCollisionOrigin();
-            }
+            g_SmokeGrenades[g_NumSmokeGrenades++] = col->GetCollisionOrigin();
         }
     }
 }
@@ -166,6 +181,9 @@ static float  s_hearFrameTime = -1.0f;
 // every bot's DoorAhead call (which becomes very expensive at a 30-bot quota).
 IHandleEntity *s_tracePlayerHandles[66];
 int s_tracePlayerHandleCount = 0;
+FramePlayerSnap g_FramePlayers[66];
+int g_FramePlayerMax = 0;
+int g_FramePlayerTick = -1;
 
 static void HearingClearSlot(int idx)
 {
@@ -175,6 +193,8 @@ static void HearingClearSlot(int idx)
     s_hearSpeed[idx] = 0.0f;
     s_hearUserId[idx] = 0;
     s_hearHasLast[idx] = false;
+    memset(&g_FramePlayers[idx], 0, sizeof(g_FramePlayers[idx]));
+    g_FramePlayers[idx].botSlot = -1;
 }
 
 void HearingReset()
@@ -182,6 +202,8 @@ void HearingReset()
     for (int i = 1; i <= 65; i++) HearingClearSlot(i);
     s_hearFrameTime = -1.0f;
     s_tracePlayerHandleCount = 0;
+    g_FramePlayerMax = 0;
+    g_FramePlayerTick = -1;
 }
 
 void HearingFrameUpdate()
@@ -196,34 +218,79 @@ void HearingFrameUpdate()
         else if (now == s_hearFrameTime) return;          // duplicate GameFrame
     }
     s_hearFrameTime = now;
+    g_FramePlayerTick = gpGlobals->tickcount;
 
     int maxClients = gpGlobals->maxClients;
     if (maxClients > 65) maxClients = 65;
+    g_FramePlayerMax = maxClients;
     s_tracePlayerHandleCount = 0;
     for (int i = 1; i <= maxClients; i++)
     {
+        FramePlayerSnap &snap = g_FramePlayers[i];
+        snap.valid = false;
+        snap.connected = false;
+        snap.alive = false;
+        snap.isBot = false;
+        snap.team = 0;
+        snap.botSlot = (i <= 64) ? (int)g_Bots.m_edictToBot[i] : -1;
+        snap.edict = 0;
+        snap.info = 0;
+        snap.baseEnt = 0;
+        snap.handle = 0;
+        snap.speed = 0.0f;
+
         edict_t *e = engine->PEntityOfEntIndex(i);
         if (e && !e->IsFree())
         {
+            snap.edict = e;
             IServerUnknown *unk = e->GetUnknown();
-            if (unk && s_tracePlayerHandleCount < 66)
-                s_tracePlayerHandles[s_tracePlayerHandleCount++] = (IHandleEntity *)unk;
+            if (unk)
+            {
+                snap.baseEnt = unk->GetBaseEntity();
+                snap.handle = (IHandleEntity *)unk;
+                if (s_tracePlayerHandleCount < 66)
+                    s_tracePlayerHandles[s_tracePlayerHandleCount++] = (IHandleEntity *)unk;
+            }
         }
         IPlayerInfo *pi = (e && !e->IsFree()) ? playerinfomanager->GetPlayerInfo(e) : 0;
+        snap.info = pi;
         if (!pi || !pi->IsConnected() || !pi->IsPlayer() || pi->IsHLTV()
             || pi->IsObserver() || pi->IsDead() || pi->GetTeamIndex() <= 0
             || pi->GetHealth() <= 0)
         {
-            HearingClearSlot(i);
+            if (pi && pi->IsConnected())
+            {
+                snap.connected = true;
+                snap.isBot = pi->IsFakeClient();
+                snap.team = pi->GetTeamIndex();
+            }
+            s_hearLastOrigin[i] = Vector(0, 0, 0);
+            s_hearLastTime[i] = 0.0f;
+            s_hearSpeed[i] = 0.0f;
+            s_hearUserId[i] = 0;
+            s_hearHasLast[i] = false;
             continue;
         }
 
         Vector p = pi->GetAbsOrigin();
+        snap.connected = true;
+        snap.alive = true;
+        snap.isBot = pi->IsFakeClient();
+        snap.team = pi->GetTeamIndex();
+        snap.origin = p;
+        snap.mins = pi->GetPlayerMins();
+        snap.maxs = pi->GetPlayerMaxs();
+
         if (p.x * p.x + p.y * p.y + p.z * p.z < 1.0f)
         {
-            HearingClearSlot(i);   // not positioned yet after spawn/map load
+            s_hearLastOrigin[i] = Vector(0, 0, 0);
+            s_hearLastTime[i] = 0.0f;
+            s_hearSpeed[i] = 0.0f;
+            s_hearUserId[i] = 0;
+            s_hearHasLast[i] = false;
             continue;
         }
+        snap.valid = true;
 
         int userId = pi->GetUserID();
         if (!s_hearHasLast[i] || s_hearUserId[i] != userId)
@@ -249,6 +316,7 @@ void HearingFrameUpdate()
         float dy = p.y - s_hearLastOrigin[i].y;
         float dist = sqrtf(dx * dx + dy * dy);
         s_hearSpeed[i] = (dist > 400.0f) ? 0.0f : dist / dt;
+        snap.speed = s_hearSpeed[i];
         s_hearLastOrigin[i] = p;
         s_hearLastTime[i] = now;
     }
@@ -267,22 +335,26 @@ bool CInsBot::ScanHearableEnemy(const Vector &pos, Vector &outPos)
     int best = 0;
     float bestDistSq = range * range;
 
-    for (int i = 1; i <= gpGlobals->maxClients; i++)
+    int selfIdx = engine ? engine->IndexOfEdict(m_edict) : 0;
+    int myTeam = m_info ? m_info->GetTeamIndex() : 0;
+    int maxClients = gpGlobals->maxClients;
+    if (maxClients > 65) maxClients = 65;
+    for (int i = 1; i <= maxClients; i++)
     {
-        if (i > 65 || !s_hearHasLast[i]) continue;
-        if (!ValidEnemy(i)) continue;
-        edict_t *e = engine->PEntityOfEntIndex(i);
-        if (!e || e->IsFree()) continue;
-        IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(e);
-        if (!pi) continue;
-
-        Vector p = pi->GetAbsOrigin();
-        float dx = p.x - pos.x, dy = p.y - pos.y, dz = p.z - pos.z;
-        float distSq = dx * dx + dy * dy + dz * dz;
-        if (distSq > range * range) continue;
+        if (!s_hearHasLast[i]) continue;
+        const FramePlayerSnap &snap = g_FramePlayers[i];
+        if (!snap.valid || !snap.edict || snap.edict == m_edict) continue;
+        if (!DMCompat_IsHostile(selfIdx, myTeam, i, snap.team)) continue;
 
         float speed = s_hearSpeed[i];
         if (speed < minSpeed) continue;
+
+        const Vector &p = snap.origin;
+        if (p.x > -48.0f && p.x < 48.0f && p.y > -48.0f && p.y < 48.0f && p.z > -48.0f && p.z < 48.0f)
+            continue;
+        float dx = p.x - pos.x, dy = p.y - pos.y, dz = p.z - pos.z;
+        float distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq > range * range) continue;
 
         // walking is only audible up close; sprinting carries further
         float effRange = range * (0.35f + 0.65f * (speed < 300.0f ? speed / 300.0f : 1.0f));
@@ -360,6 +432,96 @@ typedef void (*InsGetBoneTransformFn)(void *, int, matrix3x4_t *);
 // CBoneCache) and validates every output matrix/point before accepting it.
 // Returns 0 on any failure so BuildEnemyTargetPoints() falls back cleanly to
 // the legacy hull Z-offsets.
+struct HitboxModelCacheEntry
+{
+    bool valid;
+    int modelIndex;
+    const studiohdr_t *hdr;
+    int hitboxSet;
+    int count;
+    int bone[INS_HITBOX_AIM_MAX_POINTS];
+    float bbmin[INS_HITBOX_AIM_MAX_POINTS][3];
+    float bbmax[INS_HITBOX_AIM_MAX_POINTS][3];
+};
+static HitboxModelCacheEntry s_hitboxModelCache[16];
+static int s_hitboxModelCacheNext = 0;
+
+struct TargetPointsTickCacheEntry
+{
+    int tick;
+    bool hitboxMode;
+    Vector origin;
+    int count;
+    Vector points[INS_HITBOX_AIM_MAX_POINTS];
+};
+static TargetPointsTickCacheEntry s_targetPtsCache[66];
+static bool s_loggedHitboxOk = false;
+
+void HitboxAim_ResetCaches()
+{
+    memset(s_hitboxModelCache, 0, sizeof(s_hitboxModelCache));
+    s_hitboxModelCacheNext = 0;
+    for (int i = 0; i < 66; i++) s_targetPtsCache[i].tick = -1;
+    s_loggedHitboxOk = false;
+}
+
+static const HitboxModelCacheEntry *LookupHitboxModelTemplate(int modelIndex,
+                                                              const studiohdr_t *hdr,
+                                                              int hitboxSet)
+{
+    for (int i = 0; i < 16; i++)
+    {
+        if (s_hitboxModelCache[i].valid
+            && s_hitboxModelCache[i].modelIndex == modelIndex
+            && s_hitboxModelCache[i].hdr == hdr
+            && s_hitboxModelCache[i].hitboxSet == hitboxSet)
+            return &s_hitboxModelCache[i];
+    }
+
+    const mstudiohitboxset_t *set = hdr->pHitboxSet(hitboxSet);
+    int nBoxes = (set && set->numhitboxes > 0) ? set->numhitboxes : 0;
+    if (nBoxes > 64) nBoxes = 64;
+
+    HitboxModelCacheEntry &slot = s_hitboxModelCache[s_hitboxModelCacheNext & 15];
+    s_hitboxModelCacheNext = (s_hitboxModelCacheNext + 1) & 15;
+    slot.valid = true;
+    slot.modelIndex = modelIndex;
+    slot.hdr = hdr;
+    slot.hitboxSet = hitboxSet;
+    slot.count = 0;
+
+    if (nBoxes > 0)
+    {
+        InsHitboxDesc descs[64];
+        for (int i = 0; i < nBoxes; i++)
+        {
+            const mstudiobbox_t *hb = set->pHitbox(i);
+            descs[i].bone = hb->bone;
+            descs[i].group = hb->group;
+            descs[i].bbmin[0] = hb->bbmin.x;
+            descs[i].bbmin[1] = hb->bbmin.y;
+            descs[i].bbmin[2] = hb->bbmin.z;
+            descs[i].bbmax[0] = hb->bbmax.x;
+            descs[i].bbmax[1] = hb->bbmax.y;
+            descs[i].bbmax[2] = hb->bbmax.z;
+            descs[i].boneName = (hb->bone >= 0 && hb->bone < hdr->numbones)
+                              ? hdr->pBone(hb->bone)->pszName() : 0;
+        }
+        int selIdx[INS_HITBOX_AIM_MAX_POINTS];
+        int selCount = InsSelectAimHitboxes(descs, nBoxes, selIdx);
+        for (int i = 0; i < selCount && i < INS_HITBOX_AIM_MAX_POINTS; i++)
+        {
+            const InsHitboxDesc &d = descs[selIdx[i]];
+            if (d.bone < 0 || d.bone >= hdr->numbones) continue;
+            int out = slot.count++;
+            slot.bone[out] = d.bone;
+            slot.bbmin[out][0] = d.bbmin[0]; slot.bbmin[out][1] = d.bbmin[1]; slot.bbmin[out][2] = d.bbmin[2];
+            slot.bbmax[out][0] = d.bbmax[0]; slot.bbmax[out][1] = d.bbmax[1]; slot.bbmax[out][2] = d.bbmax[2];
+        }
+    }
+    return &slot;
+}
+
 static int BuildHitboxTargetPoints(edict_t *target, const Vector &origin,
                                    Vector *points, int maxPoints)
 {
@@ -371,7 +533,8 @@ static int BuildHitboxTargetPoints(edict_t *target, const Vector &origin,
     IServerEntity *se = target->GetIServerEntity();
     if (!baseEnt || !se) return 0;
 
-    const model_t *mod = modelinfo->GetModel(se->GetModelIndex());
+    int modelIndex = se->GetModelIndex();
+    const model_t *mod = modelinfo->GetModel(modelIndex);
     if (!mod) return 0;
     const studiohdr_t *hdr = modelinfo->GetStudiomodel(mod);
     if (!hdr || hdr->numbones <= 0 || hdr->numhitboxsets <= 0) return 0;
@@ -384,31 +547,8 @@ static int BuildHitboxTargetPoints(edict_t *target, const Vector &origin,
             hitboxSet = rawSet;
     }
 
-    const mstudiohitboxset_t *set = hdr->pHitboxSet(hitboxSet);
-    if (!set || set->numhitboxes <= 0) return 0;
-
-    int nBoxes = set->numhitboxes;
-    if (nBoxes > 64) nBoxes = 64;
-
-    InsHitboxDesc descs[64];
-    for (int i = 0; i < nBoxes; i++)
-    {
-        const mstudiobbox_t *hb = set->pHitbox(i);
-        descs[i].bone = hb->bone;
-        descs[i].group = hb->group;
-        descs[i].bbmin[0] = hb->bbmin.x;
-        descs[i].bbmin[1] = hb->bbmin.y;
-        descs[i].bbmin[2] = hb->bbmin.z;
-        descs[i].bbmax[0] = hb->bbmax.x;
-        descs[i].bbmax[1] = hb->bbmax.y;
-        descs[i].bbmax[2] = hb->bbmax.z;
-        descs[i].boneName = (hb->bone >= 0 && hb->bone < hdr->numbones)
-                          ? hdr->pBone(hb->bone)->pszName() : 0;
-    }
-
-    int selIdx[INS_HITBOX_AIM_MAX_POINTS];
-    int selCount = InsSelectAimHitboxes(descs, nBoxes, selIdx);
-    if (selCount <= 0) return 0;
+    const HitboxModelCacheEntry *tmpl = LookupHitboxModelTemplate(modelIndex, hdr, hitboxSet);
+    if (!tmpl || tmpl->count <= 0) return 0;
 
     void **vtable = *(void ***)baseEnt;
     if (!vtable) return 0;
@@ -424,17 +564,17 @@ static int BuildHitboxTargetPoints(edict_t *target, const Vector &origin,
     float emitted[INS_HITBOX_AIM_MAX_POINTS][3];
     int count = 0;
 
-    for (int i = 0; i < selCount && count < maxPoints && count < INS_HITBOX_AIM_MAX_POINTS; i++)
+    for (int i = 0; i < tmpl->count && count < maxPoints && count < INS_HITBOX_AIM_MAX_POINTS; i++)
     {
-        const InsHitboxDesc &desc = descs[selIdx[i]];
-        if (desc.bone < 0 || desc.bone >= hdr->numbones) continue;
+        int bone = tmpl->bone[i];
+        if (bone < 0 || bone >= hdr->numbones) continue;
 
         matrix3x4_t boneMat;
         InsInitBoneMatrixSentinel(boneMat.m_flMatVal);
-        getBoneTransform(baseEnt, desc.bone, &boneMat);
+        getBoneTransform(baseEnt, bone, &boneMat);
 
         float worldPt[3];
-        if (!InsTransformHitboxCenter(desc.bbmin, desc.bbmax, boneMat.m_flMatVal, worldPt))
+        if (!InsTransformHitboxCenter(tmpl->bbmin[i], tmpl->bbmax[i], boneMat.m_flMatVal, worldPt))
             continue;
         if (!InsHitboxPointIsValid(worldPt, originArr))
             continue;
@@ -448,7 +588,6 @@ static int BuildHitboxTargetPoints(edict_t *target, const Vector &origin,
         count++;
     }
 
-    static bool s_loggedHitboxOk = false;
     if (count > 0 && !s_loggedHitboxOk)
     {
         s_loggedHitboxOk = true;
@@ -466,48 +605,73 @@ static int BuildEnemyTargetPoints(edict_t *target, const Vector &origin,
 {
     if (!points || maxPoints <= 0) return 0;
 
-    int hitboxCount = BuildHitboxTargetPoints(target, origin, points, maxPoints);
-    if (hitboxCount > 0) return hitboxCount;
-
-    float top = 72.0f; // standing INS player hull height
-    if (target && playerinfomanager)
+    int entIdx = (engine && target) ? engine->IndexOfEdict(target) : 0;
+    bool hitboxOn = insbot_hitbox_aim.GetBool();
+    int tick = gpGlobals ? gpGlobals->tickcount : -1;
+    if (entIdx >= 1 && entIdx <= 65 && tick >= 0)
     {
-        IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(target);
-        if (pi)
+        const TargetPointsTickCacheEntry &ce = s_targetPtsCache[entIdx];
+        if (ce.tick == tick && ce.hitboxMode == hitboxOn
+            && ce.origin.x == origin.x && ce.origin.y == origin.y && ce.origin.z == origin.z)
         {
-            float h = pi->GetPlayerMaxs().z;
-            if (h >= 16.0f && h <= 96.0f)
-                top = h;
+            int n = (ce.count < maxPoints) ? ce.count : maxPoints;
+            for (int i = 0; i < n; i++) points[i] = ce.points[i];
+            return n;
         }
     }
 
-    float heights[3];
-    heights[0] = top * 0.625f; // chest: 45 on a standing 72-unit hull
-    heights[1] = top * 0.80f;  // upper torso/shoulders
-    heights[2] = top - 8.0f;   // head, inside the current hull
-
-    int count = 0;
-    for (int i = 0; i < 3 && count < maxPoints; i++)
+    Vector resolved[INS_HITBOX_AIM_MAX_POINTS];
+    int resolvedCount = BuildHitboxTargetPoints(target, origin, resolved, INS_HITBOX_AIM_MAX_POINTS);
+    if (resolvedCount <= 0)
     {
-        float h = heights[i];
-        if (h < 8.0f || h > top) continue;
-
-        bool duplicate = false;
-        for (int j = 0; j < count; j++)
+        float top = 72.0f; // standing INS player hull height
+        if (target && playerinfomanager)
         {
-            if (fabsf(points[j].z - (origin.z + h)) < 1.0f)
+            IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(target);
+            if (pi)
             {
-                duplicate = true;
-                break;
+                float h = pi->GetPlayerMaxs().z;
+                if (h >= 16.0f && h <= 96.0f)
+                    top = h;
             }
         }
-        if (duplicate) continue;
-
-        points[count] = origin;
-        points[count].z += h;
-        count++;
+        float heights[3];
+        heights[0] = top * 0.625f;
+        heights[1] = top * 0.80f;
+        heights[2] = top - 8.0f;
+        for (int i = 0; i < 3; i++)
+        {
+            float h = heights[i];
+            if (h < 8.0f || h > top) continue;
+            bool duplicate = false;
+            for (int j = 0; j < resolvedCount; j++)
+            {
+                if (fabsf(resolved[j].z - (origin.z + h)) < 1.0f)
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            resolved[resolvedCount] = origin;
+            resolved[resolvedCount].z += h;
+            resolvedCount++;
+        }
     }
-    return count;
+
+    if (entIdx >= 1 && entIdx <= 65 && tick >= 0)
+    {
+        TargetPointsTickCacheEntry &ce = s_targetPtsCache[entIdx];
+        ce.tick = tick;
+        ce.hitboxMode = hitboxOn;
+        ce.origin = origin;
+        ce.count = resolvedCount;
+        for (int i = 0; i < resolvedCount; i++) ce.points[i] = resolved[i];
+    }
+
+    int n = (resolvedCount < maxPoints) ? resolvedCount : maxPoints;
+    for (int i = 0; i < n; i++) points[i] = resolved[i];
+    return n;
 }
 
 bool CInsBot::IsVisible(const Vector &from, const Vector &to, edict_t *target) const
@@ -562,10 +726,11 @@ bool CInsBot::LineGoesThroughSmoke(const Vector &from, const Vector &to) const
 // one 140u threshold and one loop in the binary.
 bool LineGoesThroughSmoke(const Vector &from, const Vector &to)
 {
+    const float kSmokeRadSq = 140.0f * 140.0f;
     for (int k = 0; k < g_NumSmokeGrenades; k++)
     {
-        float distToSmoke = DistanceToLineSegment(g_SmokeGrenades[k], from, to);
-        if (distToSmoke < 140.0f) return true;
+        if (DistanceToLineSegmentSq(g_SmokeGrenades[k], from, to) < kSmokeRadSq)
+            return true;
     }
     return false;
 }
@@ -760,14 +925,33 @@ int CInsBot::FindEnemy()
     int best = 0;
     float bestDist = maxRange * maxRange;
     float bestScore = 3.4e38f;
+    int selfIdx = engine ? engine->IndexOfEdict(m_edict) : 0;
+    int maxClients = gpGlobals->maxClients;
+    if (maxClients > 65) maxClients = 65;
+    bool useSnap = (g_FramePlayerTick == gpGlobals->tickcount);
 
-    for (int i = 1; i <= gpGlobals->maxClients; i++)
+    for (int i = 1; i <= maxClients; i++)
     {
-        if (!ValidEnemy(i)) continue;
-        edict_t *e = engine->PEntityOfEntIndex(i);
-        IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(e);
-
-        Vector pos = pi->GetAbsOrigin();
+        edict_t *e = 0;
+        Vector pos;
+        if (useSnap)
+        {
+            const FramePlayerSnap &snap = g_FramePlayers[i];
+            if (!snap.valid || !snap.edict || snap.edict == m_edict) continue;
+            if (!DMCompat_IsHostile(selfIdx, myTeam, i, snap.team)) continue;
+            pos = snap.origin;
+            if (pos.x > -48.0f && pos.x < 48.0f && pos.y > -48.0f && pos.y < 48.0f && pos.z > -48.0f && pos.z < 48.0f)
+                continue;
+            e = snap.edict;
+        }
+        else
+        {
+            if (!ValidEnemy(i)) continue;
+            e = engine->PEntityOfEntIndex(i);
+            IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(e);
+            if (!pi) continue;
+            pos = pi->GetAbsOrigin();
+        }
         Vector chest = pos; chest.z += 45.0f;
         Vector d = chest - myEye;
         float distSq = d.x * d.x + d.y * d.y + d.z * d.z;
@@ -777,38 +961,28 @@ int CInsBot::FindEnemy()
         if (i == m_enemyIndex) {
             scoreDistSq *= 0.64f; // Give current target a 20% distance advantage (0.8^2)
         }
-        // Deprioritize spawn-protected enemies so any unprotected visible enemy
-        // always wins target selection; a lone protected enemy can still be tracked.
         scoreDistSq = DM_ApplySpawnProtectionScorePenalty(scoreDistSq, DMCompat_IsSpawnProtected(i));
 
         if (scoreDistSq > bestScore) continue;
 
-        // FOV check (skip if we already have this enemy locked)
+        // Horizontal 2D FOV check (avoids shrinking cone for elevated targets).
         if (i != m_enemyIndex)
         {
-            Vector dn = d;
-            float len = sqrtf(distSq);
-            if (len > 1.0f)
+            float xyLenSq = d.x * d.x + d.y * d.y;
+            if (xyLenSq > 1.0f && distSq > 250.0f * 250.0f)
             {
-                dn.x /= len; dn.y /= len; dn.z /= len;
-                float dot = dn.x * fwd.x + dn.y * fwd.y;
-                if (dot < cosFov && len > 250.0f)   // close enemies get "heard"
+                float dot = (d.x * fwd.x + d.y * fwd.y) / sqrtf(xyLenSq);
+                if (dot < cosFov)
                     continue;
             }
         }
 
+        if (g_NumSmokeGrenades > 0 && ::LineGoesThroughSmoke(myEye, chest)) continue;
+
         Vector visiblePoint;
         if (!FindVisibleTargetPoint(e, pos, visiblePoint)) continue;
-        
-        bool smokeBlocked = false;
-        for (int k = 0; k < g_NumSmokeGrenades; k++)
-        {
-            float distToSmoke = DistanceToLineSegment(g_SmokeGrenades[k], myEye, visiblePoint);
-            if (distToSmoke < 140.0f) { smokeBlocked = true; break; }
-        }
-        if (smokeBlocked) continue;
+        if (g_NumSmokeGrenades > 0 && ::LineGoesThroughSmoke(myEye, visiblePoint)) continue;
 
-        // seen: report to team radio (disabled in FFA) and feed DM combat hotspots
         float now = gpGlobals ? gpGlobals->curtime : 0.0f;
         IntelReport(myTeam, i, pos, now);
         if (DMCompat_IsActive())
@@ -818,54 +992,61 @@ int CInsBot::FindEnemy()
         best = i;
     }
 
-    // PASS 1 result: if an enemy was spotted in our assigned sector, report to squad and return
     if (best != 0)
     {
         if (IsSquadFollower())
         {
             float now = gpGlobals ? gpGlobals->curtime : 0.0f;
-            edict_t *be = engine->PEntityOfEntIndex(best);
-            IPlayerInfo *bpi = be ? playerinfomanager->GetPlayerInfo(be) : 0;
-            Vector bpos = bpi ? bpi->GetAbsOrigin() : myEye;
+            Vector bpos = (useSnap && g_FramePlayers[best].valid)
+                        ? g_FramePlayers[best].origin : myEye;
+            if (!useSnap)
+            {
+                edict_t *be = engine->PEntityOfEntIndex(best);
+                IPlayerInfo *bpi = be ? playerinfomanager->GetPlayerInfo(be) : 0;
+                if (bpi) bpos = bpi->GetAbsOrigin();
+            }
             g_Bots.ReportSquadThreat(m_squadLeaderIndex, best, bpos, now);
         }
         return best;
     }
 
-    // =========================================================================
-    // PASS 2: Squad Crossfire & Contact Assist
-    // If our sector is quiet, check if squadmates or leader are engaging an
-    // off-axis threat that we have clear line-of-sight to.
-    // =========================================================================
     if (IsSquadFollower())
     {
         float now = gpGlobals ? gpGlobals->curtime : 0.0f;
-        for (int i = 1; i <= gpGlobals->maxClients; i++)
+        for (int i = 1; i <= maxClients; i++)
         {
-            if (!ValidEnemy(i)) continue;
+            edict_t *e = 0;
+            Vector pos;
+            if (useSnap)
+            {
+                const FramePlayerSnap &snap = g_FramePlayers[i];
+                if (!snap.valid || !snap.edict || snap.edict == m_edict) continue;
+                if (!DMCompat_IsHostile(selfIdx, myTeam, i, snap.team)) continue;
+                pos = snap.origin;
+                if (pos.x > -48.0f && pos.x < 48.0f && pos.y > -48.0f && pos.y < 48.0f && pos.z > -48.0f && pos.z < 48.0f)
+                    continue;
+                e = snap.edict;
+            }
+            else
+            {
+                if (!ValidEnemy(i)) continue;
+                e = engine->PEntityOfEntIndex(i);
+                IPlayerInfo *pi = playerinfomanager ? playerinfomanager->GetPlayerInfo(e) : 0;
+                if (!pi) continue;
+                pos = pi->GetAbsOrigin();
+            }
             if (!g_Bots.IsSquadContact(m_squadLeaderIndex, i, now)) continue;
 
-            edict_t *e = engine->PEntityOfEntIndex(i);
-            IPlayerInfo *pi = playerinfomanager ? playerinfomanager->GetPlayerInfo(e) : 0;
-            if (!pi) continue;
-
-            Vector pos = pi->GetAbsOrigin();
             Vector chest = pos; chest.z += 45.0f;
             Vector d = chest - myEye;
             float distSq = d.x * d.x + d.y * d.y + d.z * d.z;
 
             if (distSq > bestDist) continue;
+            if (g_NumSmokeGrenades > 0 && ::LineGoesThroughSmoke(myEye, chest)) continue;
 
             Vector visiblePoint;
             if (!FindVisibleTargetPoint(e, pos, visiblePoint)) continue;
-
-            bool smokeBlocked = false;
-            for (int k = 0; k < g_NumSmokeGrenades; k++)
-            {
-                float distToSmoke = DistanceToLineSegment(g_SmokeGrenades[k], myEye, visiblePoint);
-                if (distToSmoke < 140.0f) { smokeBlocked = true; break; }
-            }
-            if (smokeBlocked) continue;
+            if (g_NumSmokeGrenades > 0 && ::LineGoesThroughSmoke(myEye, visiblePoint)) continue;
 
             bestDist = distSq;
             best = i;
@@ -1047,10 +1228,8 @@ int CInsBot::FindVehicleEnemy()
         if (!InsVehicleInRange(scoreDistSq, maxRange)) continue;
         if (scoreDistSq > bestDistSq) continue;
 
-        // Visibility at the measured hull point, through the same smoke rule
-        // the infantry scan uses.
+        if (g_NumSmokeGrenades > 0 && ::LineGoesThroughSmoke(myEye, aim)) continue;
         if (!IsVisible(myEye, aim, e)) continue;
-        if (LineGoesThroughSmoke(myEye, aim)) continue;
 
         bestDistSq = scoreDistSq;
         best = idx;

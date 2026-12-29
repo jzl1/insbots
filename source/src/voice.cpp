@@ -155,6 +155,7 @@ void InsVoice_Say(edict_t *speaker, int faction, int ev, float now)
     const char *wave = list[rand() % n];
 
     CVoiceFilter filter;
+    if (filter.GetRecipientCount() == 0) return;
     int pitch = 95 + (rand() % 11);   // 95..105, matching the soundscript spread
     enginesound->EmitSound(filter, idx, CHAN_VOICE, wave, 0.72f,
                            (soundlevel_t)SNDLVL_TALKING, 0, pitch);

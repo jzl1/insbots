@@ -19,9 +19,9 @@ public:
     const char *Help() const { return m_help; }
 
     const char *GetString() const { return m_value; }
-    float       GetFloat() const;
-    int         GetInt() const;
-    bool        GetBool() const { return GetFloat() != 0.0f; }
+    float       GetFloat() const  { return m_floatVal; }
+    int         GetInt() const    { return m_intVal; }
+    bool        GetBool() const   { return m_boolVal; }
 
     void        SetValue(const char *v);
 
@@ -29,9 +29,14 @@ public:
     static CfgVar *s_head;
 
 private:
+    void        UpdateCache();
+
     const char *m_name;
     const char *m_help;
     char        m_value[256];
+    float       m_floatVal;
+    int         m_intVal;
+    bool        m_boolVal;
 };
 
 // find a CfgVar by name (case-insensitive), or null

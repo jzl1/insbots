@@ -137,6 +137,28 @@ void CInsBot::UpdatePathTo(const Vector &goal, bool force)
         m_pathCursor++;
     if (m_pathCursor >= m_pathLen)
         m_pathCursor = m_pathLen - 1;
+    // Precompute cumulative suffix XY distances once per path build so
+    // per-tick RefreshRouteRank() is O(1) without walking the path or invoking
+    // transition-portal traces on distant drop edges.
+    if (m_pathLen > 0)
+    {
+        m_pathSuffixDist[m_pathLen - 1] = 0.0f;
+        Vector prevPt(0, 0, 0);
+        const NavAreaData *lastA = g_NavMesh.Area(m_path[m_pathLen - 1]);
+        if (lastA) prevPt = lastA->center;
+        for (int k = m_pathLen - 2; k >= 0; k--)
+        {
+            Vector curPt, axis; float half = 0.0f;
+            if (!g_NavMesh.GetPortalMerged(m_path[k], m_path[k + 1], curPt, axis, half))
+            {
+                const NavAreaData *a = g_NavMesh.Area(m_path[k + 1]);
+                curPt = a ? a->center : prevPt;
+            }
+            float dx = prevPt.x - curPt.x, dy = prevPt.y - curPt.y;
+            m_pathSuffixDist[k] = m_pathSuffixDist[k + 1] + sqrtf(dx * dx + dy * dy);
+            prevPt = curPt;
+        }
+    }
     m_hasMoveTarget = false;
     m_pathResult = BOT_PATH_VALID;
     // A rebuilt route may leave from a different edge. Do not let a nearly
@@ -295,6 +317,10 @@ float OpenHoldYaw(const Vector &pos, float preferredYaw)
             bestScore = score;
             bestYaw = yaw;
         }
+        // Upper bound for any later offset j is 1.0 - |offsets[j]| / 720.0.
+        if (i + 1 < (int)(sizeof(offsets) / sizeof(offsets[0]))
+            && bestScore >= 1.0f - fabsf(offsets[i + 1]) / 720.0f - 0.0001f)
+            break;
     }
     return bestYaw;
 }
@@ -415,26 +441,27 @@ bool CInsBot::SourceTurnForEdge(int fromIdx, int toIdx, const Vector &pos) const
         // orbit the lip instead of settling on it.
         return false;
     }
-    if (IsTightEdge(fromIdx, toIdx))
-        return true;
-
-    // Portal-relative hull sampling still works after a bot has aimed into a
-    // jamb, where ChokeAhead rejects a center ray blocked inside 40u. Open
-    // terrain is excluded because it lacks enclosing walls on both sides.
-    Vector portal;
-    bool havePortal = g_NavMesh.GetPortal(fromIdx, toIdx, portal);
-    float ndx = 0.0f, ndy = 0.0f;
-    if (havePortal) { ndx = portal.x - pos.x; ndy = portal.y - pos.y; }
+    // Resolve physical portal once instead of calling IsTightEdge() + a second
+    // GetPhysicalPortal() on the exact same edge.
     Vector physicalCenter;
     float physicalHalfSpan = 0.0f;
-    if (havePortal && ndx * ndx + ndy * ndy <= 360.0f * 360.0f
-        && g_NavMesh.GetPhysicalPortal(fromIdx, toIdx, physicalCenter,
-                                       physicalHalfSpan))
+    bool havePhysical = g_NavMesh.GetPhysicalPortal(fromIdx, toIdx, physicalCenter,
+                                                    physicalHalfSpan);
+    if (havePhysical && physicalHalfSpan > 0.0f && physicalHalfSpan < 40.0f)
+        return true;
+
+    Vector portal;
+    bool havePortal = g_NavMesh.GetPortal(fromIdx, toIdx, portal);
+    if (havePortal && havePhysical)
     {
-        float pdx = physicalCenter.x - pos.x;
-        float pdy = physicalCenter.y - pos.y;
-        if (pdx * pdx + pdy * pdy <= 320.0f * 320.0f)
-            return true;
+        float ndx = portal.x - pos.x, ndy = portal.y - pos.y;
+        if (ndx * ndx + ndy * ndy <= 360.0f * 360.0f)
+        {
+            float pdx = physicalCenter.x - pos.x;
+            float pdy = physicalCenter.y - pos.y;
+            if (pdx * pdx + pdy * pdy <= 320.0f * 320.0f)
+                return true;
+        }
     }
 
     if (!m_chokeCached && !m_doorCached) return false;
@@ -460,26 +487,34 @@ void CInsBot::RefreshRouteRank()
         || m_pathLen <= 0 || m_pathCursor < 0 || m_pathCursor >= m_pathLen)
         return;
 
-    Vector point = m_info->GetAbsOrigin();
-    float total = 0.0f;
+    Vector pos = m_info->GetAbsOrigin();
     int first = m_pathCursor > 0 ? m_pathCursor - 1 : m_pathCursor;
-    for (int k = first; k + 1 < m_pathLen; k++)
+    Vector nextPoint;
+    if (first + 1 < m_pathLen)
     {
-        Vector nextPoint, axis; float half = 0.0f;
-        if (!g_NavMesh.GetPortalMerged(m_path[k], m_path[k + 1],
-                                       nextPoint, axis, half)
-            && !GetSeparatedTransitionPortal(m_path[k], m_path[k + 1],
-                                             nextPoint, axis, half, 0))
+        Vector axis; float half = 0.0f;
+        if (!g_NavMesh.GetPortalMerged(m_path[first], m_path[first + 1],
+                                       nextPoint, axis, half))
         {
-            const NavAreaData *a = g_NavMesh.Area(m_path[k + 1]);
-            if (!a) continue;
-            nextPoint = a->center;
+            const NavAreaData *a = g_NavMesh.Area(m_path[first + 1]);
+            nextPoint = a ? a->center : pos;
         }
-        float dx = point.x - nextPoint.x, dy = point.y - nextPoint.y;
-        total += sqrtf(dx * dx + dy * dy);
-        point = nextPoint;
+        float dx = pos.x - nextPoint.x, dy = pos.y - nextPoint.y;
+        m_routeRemaining = sqrtf(dx * dx + dy * dy) + m_pathSuffixDist[first];
     }
-    m_routeRemaining = total;
+    else
+    {
+        const NavAreaData *a = g_NavMesh.Area(m_path[m_pathLen - 1]);
+        if (a)
+        {
+            float dx = pos.x - a->center.x, dy = pos.y - a->center.y;
+            m_routeRemaining = sqrtf(dx * dx + dy * dy);
+        }
+        else
+        {
+            m_routeRemaining = 0.0f;
+        }
+    }
 }
 
 bool CInsBot::TeammateBlockingPath(const Vector &pos, int toArea) const
@@ -528,10 +563,8 @@ bool CInsBot::TeammateBlockingPath(const Vector &pos, int toArea) const
 bool CInsBot::VehicleBlockingRoute(const Vector &pos, float moveYaw) const
 {
     if (!enginetrace || !m_info) return false;
+    if (g_Turrets.VehicleCount() <= 0) return false;
 
-    // Aim at the next nav area's portal when there is one: that is the
-    // direction the link's validity actually depends on. Fall back to the
-    // movement heading.
     Vector target;
     bool haveTarget = false;
     if (m_pathLen > 0 && m_pathCursor < m_pathLen)
@@ -548,11 +581,10 @@ bool CInsBot::VehicleBlockingRoute(const Vector &pos, float moveYaw) const
     float yr = yaw * (3.14159265f / 180.0f);
     Vector dir(cosf(yr), sinf(yr), 0);
 
-    // Same hull sweep the steering probes use, so the two agree on what
-    // "blocked" means.
     CTraceFilterSteerObstacles filter( const_cast<CInsBot *>( this ) );
     Ray_t ray; trace_t tr;
-    Vector from = pos + Vector(0, 0, 36);
+    // Standing hull [0..72] starts at feet (pos), not pos+36.
+    Vector from = pos;
     ray.Init(from, from + dir * 200.0f,
              Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
     enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &tr);

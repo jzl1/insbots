@@ -35,6 +35,10 @@ struct ObjPoint
                         // ObjectiveData block; -1 when unreadable, and the
                         // engine's own sentinel (255/-1) when the profile does
                         // not use this objective. Test with InsOrderIdValid().
+    int    cachedOwner;      // snapshot from RefreshLiveState (-1/0/1/2)
+    int    cachedHidden;     // snapshot from RefreshLiveState (-1/0/1)
+    bool   cachedSpawnZone;  // snapshot from RefreshLiveState
+    mutable int cachedNavArea; // cached FindArea/FindNearestArea for center (-2=unset)
 };
 
 class CObjectives
@@ -114,6 +118,7 @@ public:
     // round starts, otherwise every objective reads as "not in the profile"
     // and the ordering rule silently degrades to the legacy selection.
     void RefreshOrderIds();
+    void RefreshLiveState(bool force = false);
 
     ObjPoint m_objs[INSOBJ_MAX];
     int      m_count;
@@ -126,6 +131,15 @@ public:
     Vector   m_home[3];        // index 1 = team1, 2 = team2
     int      m_homeSamples[3];
     bool     m_scanned;
+    bool     m_liveStateValid;
+    bool     m_hasHostileOrNeutral[3];
+    float    m_nextLiveRefresh;
+    int      m_lastTeamOffset;
+    int      m_lastActiveOffset;
+    int      m_lastHiddenOffset;
+    bool     m_lastTeamFlip;
+    mutable const void *m_navCachePtr;
+    mutable int         m_navCacheCount;
 
     // objective letters resolved from map data (center -> letter)
     struct LetterEnt { Vector c; char letter; };

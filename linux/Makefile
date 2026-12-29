@@ -9,7 +9,7 @@ SRC := ../source/src
 BUILD := build
 OUT := ../insbots_i486.so
 
-ARCH := -m32 -mtune=i686 -march=pentium3 -mmmx -O2
+ARCH := -m32 -march=pentium4 -msse2 -mfpmath=sse -O2 -fno-math-errno -fno-trapping-math -fno-exceptions -fno-rtti -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections -flto
 DEFS := -D_LINUX -DARCH=i486 -DNDEBUG -DINSBOT_PROFILER
 DEFS += -Dstricmp=strcasecmp -D_stricmp=strcasecmp -D_strnicmp=strncasecmp -Dstrnicmp=strncasecmp
 DEFS += -Dstrcmpi=strcasecmp -D_vsnprintf=vsnprintf -D_snprintf=snprintf
@@ -24,7 +24,7 @@ endif
 ifneq ($(strip $(VERSION_SUFFIX)),)
 DEFS += -DINSBOTS_VERSION_SUFFIX="\"$(VERSION_SUFFIX)\""
 endif
-WARN := -w -fno-strict-aliasing
+WARN := -Wall -Wno-unused-parameter -Wno-sign-compare -Wno-reorder -Wno-switch -Wno-write-strings -Wno-unknown-pragmas -Wno-deprecated-declarations -Wno-class-memaccess -Wno-format-truncation -Wno-stringop-truncation -fno-strict-aliasing
 INC := -I$(SRC)
 INC += -I$(SRC)/bot
 INC += -I$(SDK)/public -I$(SDK)/public/tier0 -I$(SDK)/public/tier1 -I$(SDK)/public/dlls
@@ -58,7 +58,7 @@ $(BUILD)/convar.o: $(SDK)/tier1/convar.cpp | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(OUT): $(OBJS)
-	$(CC) -m32 -shared -o $@ $(OBJS) -L$(SDK)/linux_sdk -l:tier0_i486.so -l:vstdlib_i486.so -lm -ldl
+	$(CC) -m32 -shared -flto -Wl,--gc-sections -o $@ $(OBJS) -L$(SDK)/linux_sdk -l:tier0_i486.so -l:vstdlib_i486.so -lm -ldl
 
 clean:
 	rm -rf $(BUILD) $(OUT)

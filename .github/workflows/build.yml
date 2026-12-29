@@ -396,7 +396,7 @@ jobs:
                   if prev_nightly and prev_nightly != target:
                       prev_ref = prev_nightly
               else:
-                  tags = [t for t in git("tag", "--sort=-creatordate").splitlines() if t and t != "nightly" and t != tag]
+                  tags = [t for t in git("tag", "--sort=-v:refname").splitlines() if t and t != "nightly" and t != tag]
                   if tags:
                       prev_ref = tags[0]
 

@@ -101,11 +101,21 @@ extern "C" __declspec(naked) void _alloca_probe_16(void)
 {
     __asm {
         push    ecx
-        lea     ecx, [esp + 8]
-        sub     ecx, eax
-        and     ecx, 0FFFFFFF0h
-        mov     eax, esp
-        test    dword ptr [ecx], eax
+        lea     ecx, [esp + 8]          // original esp above saved ecx + ret addr
+        sub     ecx, eax                // raw target esp
+        and     ecx, 0FFFFFFF0h         // align down to 16 bytes
+        mov     eax, esp                // eax -> [saved ecx, ret addr]
+        push    edx
+        lea     edx, [eax + 8]          // walk down in 4 KB steps from original esp
+probe16:
+        sub     edx, 1000h
+        cmp     edx, ecx
+        jbe     last16
+        test    dword ptr [edx], eax    // touch guard page if crossed
+        jmp     probe16
+last16:
+        pop     edx
+        test    dword ptr [ecx], eax    // touch final page
         mov     esp, ecx
         mov     ecx, dword ptr [eax]
         mov     eax, dword ptr [eax + 4]

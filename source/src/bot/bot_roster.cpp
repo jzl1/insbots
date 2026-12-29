@@ -126,6 +126,8 @@ void CBotRoster::AssignPlayerSquad(int leaderIndex)
         if (bestIdx >= 0)
         {
             m_bots[bestIdx].SetSquadAssignment(leaderIndex, assignedCount, activeOrder);
+            if (leaderIndex >= 1 && leaderIndex <= 64 && assignedCount >= 0 && assignedCount < 3)
+                m_leaderMemberBotIdx[leaderIndex][assignedCount] = bestIdx;
             if (engine)
             {
                 const char *slotNames[3] = { "Left Flank", "Right Flank", "Rear Guard" };
@@ -203,6 +205,8 @@ void CBotRoster::RefillPlayerSquad(int leaderIndex)
             if (bestIdx >= 0)
             {
                 m_bots[bestIdx].SetSquadAssignment(leaderIndex, s, activeOrder);
+                if (leaderIndex >= 1 && leaderIndex <= 64 && s >= 0 && s < 3)
+                    m_leaderMemberBotIdx[leaderIndex][s] = bestIdx;
                 slotFilled[s] = true;
                 m_bots[bestIdx].Say(VOX_MOVEUP);
 
@@ -316,9 +320,9 @@ void CBotRoster::DispatchSquadOrder(int leaderIndex, int order, float wpX, float
 void CBotRoster::UpdateSquadRoster(float now)
 {
     if (!DMCompat_SquadsAllowed()) return;
-    static float s_nextSquadRosterCheck = 0.0f;
-    if (now < s_nextSquadRosterCheck) return;
-    s_nextSquadRosterCheck = now + 1.0f;
+    if (now >= 0.0f && now < m_nextSquadRosterCheck && (m_nextSquadRosterCheck - now) <= 2.0f)
+        return;
+    m_nextSquadRosterCheck = now + 1.0f;
 
     for (int clientIdx = 1; clientIdx <= gpGlobals->maxClients; clientIdx++)
     {
@@ -367,6 +371,17 @@ void CBotRoster::ResetPlayerSquads()
         m_leaderSquadThreatEnemy[L] = 0;
         m_leaderSquadThreatPos[L] = Vector(0, 0, 0);
         m_leaderSquadThreatTime[L] = 0.0f;
+        m_leaderInCoverCache[L] = false;
+        m_leaderInCoverTime[L] = -100.0f;
+        m_leaderDownNotifiedTime[L] = -100.0f;
+    }
+    for (int i = 0; i < 64; i++)
+    {
+        m_bots[i].m_squadLeaderIndex = 0;
+        m_bots[i].m_squadOrder = SQUAD_ORDER_FOLLOW;
+        m_bots[i].m_squadRespawnPendingForLeader = 0;
+        m_bots[i].m_squadRespawnSlot = 0;
+        m_bots[i].m_haveSquadCoverSpot = false;
     }
 }
 
@@ -417,7 +432,7 @@ bool CBotRoster::IsSquadContact(int leaderIndex, int enemyIdx, float now) const
     for (int slot = 0; slot < 3; slot++)
     {
         int botIdx = m_leaderMemberBotIdx[leaderIndex][slot];
-        if (botIdx >= 0 && botIdx < Count())
+        if (botIdx >= 0 && botIdx < 64 && m_bots[botIdx].m_inUse)
         {
             if (m_bots[botIdx].m_state == BOT_ALIVE && m_bots[botIdx].m_enemyIndex == enemyIdx)
                 return true;
@@ -449,26 +464,39 @@ void CBotRoster::UpdateSquadLeaderThreats(float now)
         float bestDot = 0.965f; // ~15 deg cone
         Vector bestPos(0, 0, 0);
 
-        for (int e = 1; e <= gpGlobals->maxClients; e++)
+        bool useSnap = (g_FramePlayerTick == gpGlobals->tickcount);
+        int maxC = gpGlobals->maxClients;
+        if (maxC > 65) maxC = 65;
+        for (int e = 1; e <= maxC; e++)
         {
             if (e == L) continue;
-            edict_t *ee = engine->PEntityOfEntIndex(e);
-            if (!ee || ee->IsFree() || !ee->GetUnknown()) continue;
-            IPlayerInfo *epi = playerinfomanager ? playerinfomanager->GetPlayerInfo(ee) : 0;
-            if (!epi || !epi->IsConnected() || !epi->IsPlayer() || epi->IsDead() || epi->IsObserver() || epi->IsHLTV()) continue;
-            if (epi->GetTeamIndex() == myTeam || epi->GetTeamIndex() <= 0) continue;
+            Vector rawPos;
+            if (useSnap)
+            {
+                const FramePlayerSnap &snap = g_FramePlayers[e];
+                if (!snap.valid || snap.team == myTeam || snap.team <= 0) continue;
+                rawPos = snap.origin;
+            }
+            else
+            {
+                edict_t *ee = engine->PEntityOfEntIndex(e);
+                if (!ee || ee->IsFree() || !ee->GetUnknown()) continue;
+                IPlayerInfo *epi = playerinfomanager ? playerinfomanager->GetPlayerInfo(ee) : 0;
+                if (!epi || !epi->IsConnected() || !epi->IsPlayer() || epi->IsDead() || epi->IsObserver() || epi->IsHLTV()) continue;
+                if (epi->GetTeamIndex() == myTeam || epi->GetTeamIndex() <= 0) continue;
+                rawPos = epi->GetAbsOrigin();
+            }
 
-            Vector ePos = epi->GetAbsOrigin() + Vector(0, 0, 45.0f);
-            Vector toE = ePos - eyePos;
-            float dist = sqrtf(toE.x * toE.x + toE.y * toE.y + toE.z * toE.z);
-            if (dist > 1800.0f || dist < 10.0f) continue;
-            toE.x /= dist; toE.y /= dist; toE.z /= dist;
-            float dot = fwd.x * toE.x + fwd.y * toE.y + fwd.z * toE.z;
+            Vector toE(rawPos.x - eyePos.x, rawPos.y - eyePos.y, rawPos.z + 45.0f - eyePos.z);
+            float distSq = toE.x * toE.x + toE.y * toE.y + toE.z * toE.z;
+            if (distSq > 1800.0f * 1800.0f || distSq < 100.0f) continue;
+            float invDist = 1.0f / sqrtf(distSq);
+            float dot = (fwd.x * toE.x + fwd.y * toE.y + fwd.z * toE.z) * invDist;
             if (dot > bestDot)
             {
                 bestDot = dot;
                 bestEnemy = e;
-                bestPos = epi->GetAbsOrigin();
+                bestPos = rawPos;
             }
         }
 
@@ -848,6 +876,34 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
     cache.friendlyOwned = (g_Objectives.Relation(obj, team) > 0);
 
     Vector enemyHome = SniperEnemyHome(team, op);
+    // Precompute the 8 overwatch target rays once per objective cache instead
+    // of running 3x FindNearestArea inside every candidate evaluation.
+    {
+        float targetZ = op->minZ + 45.0f;
+        cache.targets[0] = Vector(op->center.x, op->center.y, targetZ);
+        cache.targets[1] = Vector(op->minX + 24.0f, op->center.y, targetZ);
+        cache.targets[2] = Vector(op->maxX - 24.0f, op->center.y, targetZ);
+        cache.targets[3] = Vector(op->center.x, op->minY + 24.0f, targetZ);
+        cache.targets[4] = Vector(op->center.x, op->maxY - 24.0f, targetZ);
+
+        Vector approach = enemyHome - op->center;
+        approach.z = 0.0f;
+        float approachLength = sqrtf(approach.x * approach.x + approach.y * approach.y);
+        if (approachLength > 1.0f) { approach.x /= approachLength; approach.y /= approachLength; }
+        else { approach = Vector(1, 0, 0); }
+        Vector lateral(-approach.y, approach.x, 0);
+        for (int a = 0; a < 3; a++)
+        {
+            float side = (a == 1) ? 180.0f : (a == 2 ? -180.0f : 0.0f);
+            Vector probePt = op->center + approach * 350.0f + lateral * side;
+            int areaIdx = g_NavMesh.FindNearestArea(probePt);
+            const NavAreaData *area = g_NavMesh.Area(areaIdx);
+            cache.targets[5 + a] = area ? area->center + Vector(0, 0, 45.0f)
+                                        : Vector(probePt.x, probePt.y, targetZ);
+        }
+        cache.targetCount = 8;
+    }
+
     int objectiveArea = g_NavMesh.FindNearestArea(op->center);
     int objectiveComponent = g_NavMesh.ComponentForArea(objectiveArea);
     const int kSectorCount = 8;
@@ -856,6 +912,8 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
     int sectorCount[kSectorCount] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     int sectorWorst[kSectorCount];
     for (int s = 0; s < kSectorCount; s++) sectorWorst[s] = -1;
+    const float kMinDistSq = 500.0f * 500.0f;
+    const float kMaxDistSq = 3300.0f * 3300.0f;
     for (int i = 0; i < g_NavMesh.GetTotalSniperSpotCount(); i++)
     {
         const HidingSpot *spot = g_NavMesh.GetSniperSpot(i);
@@ -863,24 +921,26 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
         if (objectiveComponent >= 0
             && g_NavMesh.ComponentForArea(spot->areaIdx) != objectiveComponent)
             continue;
-        // Area-center and authored samples can differ from the interpolated
-        // walkable surface on sloped nav geometry. Perches are player-origin
-        // positions, so evaluate every candidate against its owning area's Z.
-        Vector candidatePos(spot->pos.x, spot->pos.y,
-                            g_NavMesh.GetZ(spot->areaIdx,
-                                          spot->pos.x, spot->pos.y));
-        float dx = candidatePos.x - op->center.x;
-        float dy = candidatePos.y - op->center.y;
-        float distance = sqrtf(dx * dx + dy * dy);
-        float range = sniper_ow::RangeScore(distance);
-        if (range < 0.0f) continue;
+        // Reject by cheap 2D squared distance & frontline before GetZ/sqrtf.
+        float dx = spot->pos.x - op->center.x;
+        float dy = spot->pos.y - op->center.y;
+        float distSq = dx * dx + dy * dy;
+        if (distSq < kMinDistSq || distSq > kMaxDistSq) continue;
 
         sniper_ow::FrontlineRule frontline = sniper_ow::EvaluateFrontline(
-            candidatePos.x, candidatePos.y,
+            spot->pos.x, spot->pos.y,
             op->center.x, op->center.y,
             enemyHome.x, enemyHome.y,
             cache.friendlyOwned);
         if (!frontline.allowed) continue;
+
+        float distance = sqrtf(distSq);
+        float range = sniper_ow::RangeScore(distance);
+        if (range < 0.0f) continue;
+
+        Vector candidatePos(spot->pos.x, spot->pos.y,
+                            g_NavMesh.GetZ(spot->areaIdx,
+                                          spot->pos.x, spot->pos.y));
 
         const NavAreaData *area = g_NavMesh.Area(spot->areaIdx);
         float elevation = candidatePos.z - op->minZ;
@@ -1027,35 +1087,35 @@ bool CBotRoster::EvaluateSniperCandidate(int team, int obj,
     if (!op || !enginetrace) return false;
     EngineSniperProbe probe;
 
+    const SniperObjectiveCache &cache = m_sniperCache[team][obj];
     Vector targets[8];
-    float targetZ = op->minZ + 45.0f;
-    targets[0] = Vector(op->center.x, op->center.y, targetZ);
-    targets[1] = Vector(op->minX + 24.0f, op->center.y, targetZ);
-    targets[2] = Vector(op->maxX - 24.0f, op->center.y, targetZ);
-    targets[3] = Vector(op->center.x, op->minY + 24.0f, targetZ);
-    targets[4] = Vector(op->center.x, op->maxY - 24.0f, targetZ);
-
-    Vector approach = SniperEnemyHome(team, op) - op->center;
-    approach.z = 0.0f;
-    float approachLength = sqrtf(approach.x * approach.x + approach.y * approach.y);
-    if (approachLength > 1.0f)
+    if (cache.targetCount == 8)
     {
-        approach.x /= approachLength;
-        approach.y /= approachLength;
+        for (int t = 0; t < 8; t++) targets[t] = cache.targets[t];
     }
     else
     {
-        approach = Vector(1, 0, 0);
-    }
-    Vector lateral(-approach.y, approach.x, 0);
-    for (int a = 0; a < 3; a++)
-    {
-        float side = (a == 1) ? 180.0f : (a == 2 ? -180.0f : 0.0f);
-        Vector probe = op->center + approach * 350.0f + lateral * side;
-        int areaIdx = g_NavMesh.FindNearestArea(probe);
-        const NavAreaData *area = g_NavMesh.Area(areaIdx);
-        targets[5 + a] = area ? area->center + Vector(0, 0, 45.0f)
-                              : Vector(probe.x, probe.y, targetZ);
+        float targetZ = op->minZ + 45.0f;
+        targets[0] = Vector(op->center.x, op->center.y, targetZ);
+        targets[1] = Vector(op->minX + 24.0f, op->center.y, targetZ);
+        targets[2] = Vector(op->maxX - 24.0f, op->center.y, targetZ);
+        targets[3] = Vector(op->center.x, op->minY + 24.0f, targetZ);
+        targets[4] = Vector(op->center.x, op->maxY - 24.0f, targetZ);
+        Vector approach = SniperEnemyHome(team, op) - op->center;
+        approach.z = 0.0f;
+        float approachLength = sqrtf(approach.x * approach.x + approach.y * approach.y);
+        if (approachLength > 1.0f) { approach.x /= approachLength; approach.y /= approachLength; }
+        else { approach = Vector(1, 0, 0); }
+        Vector lateral(-approach.y, approach.x, 0);
+        for (int a = 0; a < 3; a++)
+        {
+            float side = (a == 1) ? 180.0f : (a == 2 ? -180.0f : 0.0f);
+            Vector probePt = op->center + approach * 350.0f + lateral * side;
+            int areaIdx = g_NavMesh.FindNearestArea(probePt);
+            const NavAreaData *area = g_NavMesh.Area(areaIdx);
+            targets[5 + a] = area ? area->center + Vector(0, 0, 45.0f)
+                                  : Vector(probePt.x, probePt.y, targetZ);
+        }
     }
 
     float crouchEye = insbot_crouch_eye_height.GetFloat();
@@ -1618,14 +1678,23 @@ void CBotRoster::UpdateCaptureCommitments(float now)
         int teamPlayers = 0;
         if (gpGlobals)
         {
-            for (int i = 1; i <= gpGlobals->maxClients; i++)
+            if (g_FramePlayerTick == gpGlobals->tickcount)
             {
-                edict_t *e = engine->PEntityOfEntIndex(i);
-                if (!e || e->IsFree()) continue;
-                IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(e);
-                if (!pi || !pi->IsConnected() || pi->IsDead() || pi->IsObserver() || pi->IsHLTV()
-                    || pi->GetTeamIndex() != team) continue;
-                teamPlayers++;
+                for (int i = 1; i <= g_FramePlayerMax; i++)
+                    if (g_FramePlayers[i].alive && g_FramePlayers[i].team == team)
+                        teamPlayers++;
+            }
+            else
+            {
+                for (int i = 1; i <= gpGlobals->maxClients; i++)
+                {
+                    edict_t *e = engine->PEntityOfEntIndex(i);
+                    if (!e || e->IsFree()) continue;
+                    IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(e);
+                    if (!pi || !pi->IsConnected() || pi->IsDead() || pi->IsObserver() || pi->IsHLTV()
+                        || pi->GetTeamIndex() != team) continue;
+                    teamPlayers++;
+                }
             }
         }
         if (teamPlayers < teamBots) teamPlayers = teamBots;
@@ -1773,6 +1842,17 @@ bool CBotRoster::IsCaptureCommitment(const CInsBot *bot, int team) const
 
 CInsBot *CBotRoster::FindByEdict(edict_t *e)
 {
+    if (!e) return 0;
+    if (engine)
+    {
+        int ei = engine->IndexOfEdict(e);
+        if (ei >= 1 && ei <= 64)
+        {
+            short slot = m_edictToBot[ei];
+            if (slot >= 0 && slot < 64 && m_bots[slot].m_inUse && m_bots[slot].m_edict == e)
+                return &m_bots[slot];
+        }
+    }
     for (int i = 0; i < 64; i++)
         if (m_bots[i].m_inUse && m_bots[i].m_edict == e) return &m_bots[i];
     return 0;
@@ -2003,6 +2083,10 @@ void CBotRoster::LevelInit(const char *mapname)
     ResetLadderQueues();
     IntelReset();
     HearingReset();
+    HitboxAim_ResetCaches();
+    Smoke_ResetCache();
+    m_nextSquadRosterCheck = 0.0f;
+    for (int i = 0; i < 65; i++) m_edictToBot[i] = -1;
     m_captureUpdateTime[0] = m_captureUpdateTime[1] = m_captureUpdateTime[2] = -999.0f;
     m_captureRefillTime[0] = m_captureRefillTime[1] = m_captureRefillTime[2] = -999.0f;
     m_captureTarget[0] = m_captureTarget[1] = m_captureTarget[2] = -1;
@@ -2087,6 +2171,21 @@ void CBotRoster::BuildCoverDatabase()
         { 0.15f,0.85f },  { 0.85f,0.85f }
     };
 
+    // Precompute spawn-zone flags and sector unit vectors once before the
+    // ~125k-sample loop.
+    int objCount = g_Objectives.Count();
+    if (objCount > INSOBJ_MAX) objCount = INSOBJ_MAX;
+    bool objIsSpawn[INSOBJ_MAX];
+    for (int j = 0; j < objCount; ++j)
+        objIsSpawn[j] = g_Objectives.IsSpawnZone(j, 1) || g_Objectives.IsSpawnZone(j, 2);
+
+    Vector sectorDirs[COVER_SECTORS];
+    for (int d = 0; d < COVER_SECTORS; ++d)
+    {
+        float yr = (float)d * COVER_SECTOR_DEG * (3.14159265358979f / 180.0f);
+        sectorDirs[d] = Vector(cosf(yr), sinf(yr), 0.0f);
+    }
+
     CTraceFilterWorldAndPropsOnly wf;
     Ray_t ray; trace_t tr;
 
@@ -2095,8 +2194,6 @@ void CBotRoster::BuildCoverDatabase()
         if (capacityHit) break;
         const NavAreaData *A = g_NavMesh.Area(ai);
         if (!A) continue;
-        
-        
 
         float w = A->hi.x - A->lo.x;
         float hh = A->hi.y - A->lo.y;
@@ -2107,18 +2204,16 @@ void CBotRoster::BuildCoverDatabase()
                      A->lo.y + hh * SAMPLE_FRAC[smp][1],
                      A->center.z);
 
-                        bool insideSpawnZone = false;
-            for (int j = 0; j < g_Objectives.Count(); ++j)
+            bool insideSpawnZone = false;
+            for (int j = 0; j < objCount; ++j)
             {
+                if (!objIsSpawn[j]) continue;
                 const ObjPoint *op2 = g_Objectives.Get(j);
                 if (!op2) continue;
                 if (C.x >= op2->minX && C.x <= op2->maxX && C.y >= op2->minY && C.y <= op2->maxY)
                 {
-                    if (g_Objectives.IsSpawnZone(j, 1) || g_Objectives.IsSpawnZone(j, 2))
-                    {
-                        insideSpawnZone = true;
-                        break;
-                    }
+                    insideSpawnZone = true;
+                    break;
                 }
             }
             if (insideSpawnZone) { spawnSkipped++; continue; }
@@ -2130,8 +2225,7 @@ void CBotRoster::BuildCoverDatabase()
             bool sampleInSolid = false;
             for (int d = 0; d < COVER_SECTORS; ++d)
             {
-                float yr = (float)d * COVER_SECTOR_DEG * (3.14159265358979f / 180.0f);
-                Vector dir(cosf(yr), sinf(yr), 0.0f);
+                const Vector &dir = sectorDirs[d];
 
                 Vector eyeS = C + Vector(0, 0, 58);
                 ray.Init(eyeS, eyeS + dir * rayLen);
@@ -2183,7 +2277,7 @@ void CBotRoster::BuildCoverDatabase()
             memcpy(dst.crouchMask, crouchMask, sizeof(dst.crouchMask));
             dst.tier = tier;
             dst.isLowOnly = lowOnly ? 1 : 0;
-            dst.areaIdx = (short)ai;
+            dst.areaIdx = ai;
             m_coverCount++;
         }
     }
@@ -2267,6 +2361,7 @@ void CBotRoster::FreeCoverDatabase()
     if (m_coverOwnedSince) { free(m_coverOwnedSince); m_coverOwnedSince = 0; }
     m_coverCount = 0;
     m_coverCapacity = 0;
+    for (int i = 0; i < 64; i++) m_bots[i].m_ownedCoverIdx = -1;
 }
 
 bool CBotRoster::IsCoverOccupiedByOther(int coverIdx, int myRosterIdx) const
@@ -2279,14 +2374,14 @@ bool CBotRoster::IsCoverOccupiedByOther(int coverIdx, int myRosterIdx) const
 
 void CBotRoster::ReleaseCoverOwnership(int rosterIdx)
 {
-    if (!m_coverOwnerSlot || rosterIdx < 0 || rosterIdx >= 64) return;
-    for (int i = 0; i < m_coverCapacity; i++)
+    if (rosterIdx < 0 || rosterIdx >= 64) return;
+    int idx = m_bots[rosterIdx].m_ownedCoverIdx;
+    m_bots[rosterIdx].m_ownedCoverIdx = -1;
+    if (!m_coverOwnerSlot || idx < 0 || idx >= m_coverCapacity) return;
+    if (m_coverOwnerSlot[idx] == (short)rosterIdx)
     {
-        if (m_coverOwnerSlot[i] == (short)rosterIdx)
-        {
-            m_coverOwnerSlot[i] = -1;
-            m_coverOwnedSince[i] = 0.0f;
-        }
+        m_coverOwnerSlot[idx] = -1;
+        if (m_coverOwnedSince) m_coverOwnedSince[idx] = 0.0f;
     }
 }
 void CBotRoster::LevelShutdown()
@@ -2301,6 +2396,10 @@ void CBotRoster::LevelShutdown()
     ResetBodyGracePlayers(true);
     ResetLadderQueues();
     HearingReset();
+    HitboxAim_ResetCaches();
+    Smoke_ResetCache();
+    m_nextSquadRosterCheck = 0.0f;
+    for (int i = 0; i < 65; i++) m_edictToBot[i] = -1;
     ResetSniperCaches();
     InsBots_ResetPortalTransit();
     g_NavMesh.Free();

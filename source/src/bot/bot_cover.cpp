@@ -96,7 +96,7 @@ float CInsBot::EvaluateCover(const CoverPoint &cp, const Vector &threatPos) cons
     return s;
 }
 
-bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier)
+bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow)
 {
     if (!g_Bots.m_coverPoints || g_Bots.CoverCount() <= 0) return false;
 
@@ -112,49 +112,85 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
 
     float searchR = insbot_cover_search_radius.GetFloat();
     if (searchR < 100.0f) searchR = 100.0f;
-    for (int i = 1; i <= gpGlobals->maxClients && threatCount < 5; i++)
+    if (myTeam >= 1 && myTeam <= 2)
     {
-        if (!g_Intel[myTeam].enemy[i].valid) continue;
-        if (!IntelEnemyIsLive(myTeam, i)) continue;
-        Vector ip = g_Intel[myTeam].enemy[i].pos;
-        if (now - g_Intel[myTeam].enemy[i].time > insbot_intel_time.GetFloat()) continue;
-        bool isPrimary = (ip.x == primaryThreat.x && ip.y == primaryThreat.y);
-        if (isPrimary) continue;
-        float dSq = (ip - pos).LengthSqr();
-        if (dSq > (searchR * 2.5f) * (searchR * 2.5f)) continue;
-        bool dup = false;
-        for (int t=0;t<threatCount;t++)
-            if (threats[t].x == ip.x && threats[t].y == ip.y) { dup=true;break; }
-        if (!dup) threats[threatCount++] = ip;
+        float intelTime = insbot_intel_time.GetFloat();
+        float maxIntelSq = (searchR * 2.5f) * (searchR * 2.5f);
+        for (int i = 1; i <= gpGlobals->maxClients && threatCount < 5; i++)
+        {
+            if (!g_Intel[myTeam].enemy[i].valid) continue;
+            if (!IntelEnemyIsLive(myTeam, i)) continue;
+            Vector ip = g_Intel[myTeam].enemy[i].pos;
+            if (now - g_Intel[myTeam].enemy[i].time > intelTime) continue;
+            bool isPrimary = (ip.x == primaryThreat.x && ip.y == primaryThreat.y);
+            if (isPrimary) continue;
+            float dSq = (ip - pos).LengthSqr();
+            if (dSq > maxIntelSq) continue;
+            bool dup = false;
+            for (int t = 0; t < threatCount; t++)
+                if (threats[t].x == ip.x && threats[t].y == ip.y) { dup = true; break; }
+            if (!dup) threats[threatCount++] = ip;
+        }
     }
 
     // ---- score candidates within search radius ----
     float maxReach = insbot_cover_max_reach.GetFloat();
+    float effR = (searchR < maxReach) ? searchR : maxReach;
+    if (effR <= 0.0f) return false;
+    float effRSq = effR * effR;
     float tierW = insbot_cover_tier_weight.GetFloat();
     float distW = insbot_cover_dist_weight.GetFloat();
     float advP = insbot_cover_advance_penalty.GetFloat();
     float minScore = insbot_cover_min_score.GetFloat();
+    float formBonus = insbot_cover_formation_bonus.GetFloat();
 
+    // Hoist squad leader position outside the candidate loop.
+    bool hasLeaderPos = false;
+    Vector leaderPos(0, 0, 0);
+    float distLeaderToMe = 0.0f;
+    if (IsSquadFollower() && m_squadLeaderIndex >= 1 && m_squadLeaderIndex <= gpGlobals->maxClients)
+    {
+        if (g_FramePlayerTick == gpGlobals->tickcount && g_FramePlayers[m_squadLeaderIndex].connected)
+        {
+            leaderPos = g_FramePlayers[m_squadLeaderIndex].origin;
+            distLeaderToMe = xyd(pos, leaderPos);
+            hasLeaderPos = true;
+        }
+        else
+        {
+            edict_t *le = engine->PEntityOfEntIndex(m_squadLeaderIndex);
+            IPlayerInfo *lpi2 = (le && !le->IsFree()) ? playerinfomanager->GetPlayerInfo(le) : 0;
+            if (lpi2)
+            {
+                leaderPos = lpi2->GetAbsOrigin();
+                distLeaderToMe = xyd(pos, leaderPos);
+                hasLeaderPos = true;
+            }
+        }
+    }
+
+    bool hasPrimary = (primaryThreat.x != 0.0f || primaryThreat.y != 0.0f || primaryThreat.z != 0.0f);
     float myT = xyd(pos, primaryThreat);
     float bestScore = minScore;
     int bestIdx = -1;
     float bestDist = 0.0f;
+    int myRosterIdx = (int)(this - g_Bots.m_bots);
 
-    for (int ci = 0; ci < g_Bots.CoverCount(); ++ci)
+    auto scoreCandidate = [&](int ci)
     {
         const CoverPoint *cp = g_Bots.CoverAt(ci);
-        if (!cp) continue;
+        if (!cp) return;
 
         Vector candPos = cp->pos;
-        float dMeCand = sqrtf((candPos - pos).LengthSqr());
-        if (dMeCand > searchR || dMeCand > maxReach) continue;
+        float dSq = (candPos - pos).LengthSqr();
+        if (dSq > effRSq) return;
 
         int ownerSlot = g_Bots.CoverOwnerSlot(ci);
-        if (ownerSlot >= 0 && ownerSlot != (int)(this - g_Bots.m_bots))
+        if (ownerSlot >= 0 && ownerSlot != myRosterIdx)
         {
             CInsBot *owner = (ownerSlot < 64) ? &g_Bots.m_bots[ownerSlot] : 0;
             bool aliveAndUsed = owner && owner->m_inUse && owner->m_info && !owner->m_info->IsDead();
-            if (aliveAndUsed) continue;
+            if (aliveAndUsed) return;
         }
 
         float worst = 1e30f;
@@ -165,32 +201,46 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
         }
         if (threatCount == 0) worst = 0.0f;
 
-        // Guard: if primaryThreat is unset (zero-vector), skip the advance penalty
-        // to avoid penalizing based on distance to world origin.
-        if (primaryThreat.x != 0.0f || primaryThreat.y != 0.0f || primaryThreat.z != 0.0f)
+        if (hasPrimary)
         {
-            float dT = sqrtf((candPos - primaryThreat).LengthSqr());
+            float dT = xyd(candPos, primaryThreat);
             if (dT < myT - 48.0f) worst -= advP;
         }
+        float dMeCand = sqrtf(dSq);
         worst -= distW * dMeCand;
         worst += tierW * cp->tier;
         if (cp->isLowOnly) worst -= 15.0f;
-        // Formation bias: squad followers prefer cover closer to their leader
-        if (IsSquadFollower())
+        if (hasLeaderPos)
         {
-            edict_t *le = engine->PEntityOfEntIndex(m_squadLeaderIndex);
-            IPlayerInfo *lpi2 = (le && !le->IsFree()) ? playerinfomanager->GetPlayerInfo(le) : 0;
-            if (lpi2)
-            {
-                Vector leaderPos = lpi2->GetAbsOrigin();
-                float distLeaderToCand = xyd(candPos, leaderPos);
-                float distLeaderToMe = xyd(pos, leaderPos);
-                if (distLeaderToCand < distLeaderToMe)
-                    worst += insbot_cover_formation_bonus.GetFloat();
-            }
+            if (xyd(candPos, leaderPos) < distLeaderToMe)
+                worst += formBonus;
         }
 
         if (worst > bestScore) { bestScore = worst; bestIdx = ci; bestDist = dMeCand; }
+    };
+
+    if (g_Bots.m_coverGridCells && g_Bots.m_coverGridStart
+        && g_Bots.m_coverGridW > 0 && g_Bots.m_coverGridH > 0)
+    {
+        int x0 = g_Bots.CoverGridCellX(pos.x - effR);
+        int x1 = g_Bots.CoverGridCellX(pos.x + effR);
+        int y0 = g_Bots.CoverGridCellY(pos.y - effR);
+        int y1 = g_Bots.CoverGridCellY(pos.y + effR);
+        for (int gy = y0; gy <= y1; gy++)
+        {
+            int rowBase = gy * g_Bots.m_coverGridW;
+            for (int gx = x0; gx <= x1; gx++)
+            {
+                int cell = rowBase + gx;
+                for (int k = g_Bots.m_coverGridStart[cell]; k < g_Bots.m_coverGridStart[cell + 1]; k++)
+                    scoreCandidate(g_Bots.m_coverGridCells[k]);
+            }
+        }
+    }
+    else
+    {
+        for (int ci = 0; ci < g_Bots.CoverCount(); ++ci)
+            scoreCandidate(ci);
     }
 
     if (bestIdx < 0) return false;
@@ -198,21 +248,18 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     const CoverPoint *bp = g_Bots.CoverAt(bestIdx);
     if (!bp) return false;
 
-    // Validate the ownership tables before touching anything, including the
-    // caller's output parameters. (This check already preceded the ownership
-    // writes; what changes here is that a failure no longer leaves outSpot /
-    // outTier half-populated.)
     if (!g_Bots.m_coverOwnerSlot || !g_Bots.m_coverOwnedSince) return false;
 
     outSpot = bp->pos;
     outTier = bp->tier;
+    if (outIsLow) *outIsLow = (bp->isLowOnly != 0);
 
-    int myRosterIdx = (int)(this - g_Bots.m_bots);
     g_Bots.ReleaseCoverOwnership(myRosterIdx);   // release any previously held spot
     g_Bots.m_coverOwnerSlot[bestIdx] = (short)myRosterIdx;
     g_Bots.m_coverOwnedSince[bestIdx] = now;
+    m_ownedCoverIdx = bestIdx;
 
-        if (insbot_debug.GetBool()) BotDbg("[insbots] %s COVER chose idx=%d tier=%d low=%u score=%.1f dist=%.0f\n",
-            m_name, bestIdx, outTier, bp->isLowOnly, bestScore, bestDist);
+    if (insbot_debug.GetBool()) BotDbg("[insbots] %s COVER chose idx=%d tier=%d low=%u score=%.1f dist=%.0f\n",
+        m_name, bestIdx, outTier, bp->isLowOnly, bestScore, bestDist);
     return true;
 }

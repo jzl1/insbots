@@ -26,10 +26,11 @@ extern "C" {
 #include "cfgvar.h"
 #include "dm_compat.h"
 
-extern CfgVar insbot_dm_mode;
-extern CfgVar insbot_dm_squads;
-extern CfgVar insbot_debug;
-extern bool   g_RoundFrozen;
+extern CfgVar       insbot_dm_mode;
+extern CfgVar       insbot_dm_squads;
+extern CfgVar       insbot_debug;
+extern CGlobalVars *gpGlobals;
+extern bool         g_RoundFrozen;
 
 struct DMCompatRuntime
 {
@@ -89,9 +90,34 @@ static int FindInsDMPhdrCallback(struct dl_phdr_info *info, size_t /*size*/, voi
 }
 #endif
 
+static float s_nextBridgeProbeTime = 0.0f;
+static bool  s_lastSquadsAllowed = true;
+#ifdef _LINUX
+static char  s_cachedInsDMPath[512] = "";
+#endif
+
 static void PollInsDMBridge(int maxClients, int &outBridgeMode)
 {
     outBridgeMode = INSDM_STATE_MODE_OFF;
+    const char *cfgVal = insbot_dm_mode.GetString();
+    if (cfgVal && (DM_StrEqNoCase(cfgVal, "0") || DM_StrEqNoCase(cfgVal, "off")))
+    {
+        s_dm.bridgeConnected = false;
+        s_dm.phase = INSDM_STATE_PHASE_IDLE;
+        s_dm.allowExplosives = true;
+        s_dm.refillOnKill = false;
+        memset(s_dm.spawnProtected, 0, sizeof(s_dm.spawnProtected));
+        return;
+    }
+
+    float now = gpGlobals ? gpGlobals->curtime : 0.0f;
+    if (!s_dm.bridgeConnected)
+    {
+        if (now > 0.0f && now < s_nextBridgeProbeTime && (s_nextBridgeProbeTime - now) <= 2.0f)
+            return;
+        s_nextBridgeProbeTime = now + 1.0f;
+    }
+
     s_dm.bridgeConnected = false;
     s_dm.phase = INSDM_STATE_PHASE_IDLE;
     s_dm.allowExplosives = true;
@@ -101,16 +127,27 @@ static void PollInsDMBridge(int maxClients, int &outBridgeMode)
     InsDMCreateInterfaceFn pCreateInterface = NULL;
 #ifdef _LINUX
     void *dlHandle = NULL;
-    InsDMLinuxFindCtx findCtx;
-    findCtx.path[0] = 0;
-    findCtx.found = false;
-    dl_iterate_phdr(FindInsDMPhdrCallback, &findCtx);
-    if (findCtx.found)
+    if (s_cachedInsDMPath[0])
     {
-        dlHandle = dlopen(findCtx.path, RTLD_NOLOAD | RTLD_LAZY);
-        if (dlHandle)
-            pCreateInterface = (InsDMCreateInterfaceFn)dlsym(dlHandle, "CreateInterface");
+        dlHandle = dlopen(s_cachedInsDMPath, RTLD_NOLOAD | RTLD_LAZY);
+        if (!dlHandle)
+            s_cachedInsDMPath[0] = 0;
     }
+    if (!dlHandle)
+    {
+        InsDMLinuxFindCtx findCtx;
+        findCtx.path[0] = 0;
+        findCtx.found = false;
+        dl_iterate_phdr(FindInsDMPhdrCallback, &findCtx);
+        if (findCtx.found)
+        {
+            strncpy(s_cachedInsDMPath, findCtx.path, sizeof(s_cachedInsDMPath) - 1);
+            s_cachedInsDMPath[sizeof(s_cachedInsDMPath) - 1] = 0;
+            dlHandle = dlopen(s_cachedInsDMPath, RTLD_NOLOAD | RTLD_LAZY);
+        }
+    }
+    if (dlHandle)
+        pCreateInterface = (InsDMCreateInterfaceFn)dlsym(dlHandle, "CreateInterface");
 #else
     void *hMod = GetModuleHandleA("ins_dm.dll");
     if (hMod)
@@ -201,18 +238,14 @@ void DMCompat_FrameSync(int maxClients)
             g_Bots.ResetPlayerSquads();
         }
     }
-    else if (!DMCompat_SquadsAllowed())
+
+    bool squadsAllowed = DMCompat_SquadsAllowed();
+    if (!squadsAllowed && s_lastSquadsAllowed)
     {
         // Guard against runtime dm_squads 1 -> 0 toggle in TDM
-        for (int i = 0; i < 64; i++)
-        {
-            if (g_Bots.m_bots[i].m_inUse && g_Bots.m_bots[i].HasSquadLeader())
-            {
-                g_Bots.ResetPlayerSquads();
-                break;
-            }
-        }
+        g_Bots.ResetPlayerSquads();
     }
+    s_lastSquadsAllowed = squadsAllowed;
 }
 
 void DMCompat_OnLevelInit()
@@ -220,14 +253,19 @@ void DMCompat_OnLevelInit()
     s_dm.hotspots.Reset();
     memset(s_dm.spawnProtected, 0, sizeof(s_dm.spawnProtected));
     s_dm.lastLoggedMode = -1;
+    s_nextBridgeProbeTime = 0.0f;
+    s_lastSquadsAllowed = true;
 }
 
 void DMCompat_OnLevelShutdown()
 {
     s_dm.hotspots.Reset();
     memset(s_dm.spawnProtected, 0, sizeof(s_dm.spawnProtected));
+    s_dm.mode = INSDM_STATE_MODE_OFF;
     s_dm.bridgeConnected = false;
     s_dm.phase = INSDM_STATE_PHASE_IDLE;
+    s_nextBridgeProbeTime = 0.0f;
+    s_lastSquadsAllowed = true;
 }
 
 int DMCompat_GetMode() { return s_dm.mode; }

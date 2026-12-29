@@ -105,8 +105,11 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
         {
             m_deadLeaderFallbackSince = now;
             m_deadLeaderCorpsePos = (m_lastLeaderTime > 0.0f) ? m_lastLeaderPos : m_info->GetAbsOrigin();
-            if (engine)
+            if (engine && m_squadLeaderIndex >= 1 && m_squadLeaderIndex <= 64
+                && (now - g_Bots.m_leaderDownNotifiedTime[m_squadLeaderIndex] > 1.0f
+                    || now < g_Bots.m_leaderDownNotifiedTime[m_squadLeaderIndex]))
             {
+                g_Bots.m_leaderDownNotifiedTime[m_squadLeaderIndex] = now;
                 char cmdBuf[80];
                 _snprintf(cmdBuf, sizeof(cmdBuf), "insbot_squad_leader_down %d\n", m_squadLeaderIndex);
                 engine->ServerCommand(cmdBuf);
@@ -161,15 +164,13 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
     m_lastLeaderTime = now;
 
     // Fix 3: track leader's forward direction for anti-boxing path detection
-    float leaderSpdNow = sqrtf(leaderVel.x * leaderVel.x + leaderVel.y * leaderVel.y);
-    if (leaderSpdNow > 5.0f)  // lowered from 10 to catch slow walk
+    float leaderSpeed = sqrtf(leaderVel.x * leaderVel.x + leaderVel.y * leaderVel.y);
+    if (leaderSpeed > 5.0f)  // lowered from 10 to catch slow walk
     {
-        m_lastLeaderMoveDir.x = leaderVel.x / leaderSpdNow;
-        m_lastLeaderMoveDir.y = leaderVel.y / leaderSpdNow;
+        m_lastLeaderMoveDir.x = leaderVel.x / leaderSpeed;
+        m_lastLeaderMoveDir.y = leaderVel.y / leaderSpeed;
         m_lastLeaderMoveDir.z = 0.0f;
     }
-
-    float leaderSpeed = sqrtf(leaderVel.x * leaderVel.x + leaderVel.y * leaderVel.y);
 
     // Change 2: Formation heading — velocity-direction-only.
     // When leader moves: track velocity direction. When leader stops: hold
@@ -195,62 +196,98 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
     // Primary: check if the leader is near a CoverPoint whose blockMask protects
     //   from the direction of the freshest known enemy.
     // Fallback: crouched/proned + stationary (maxs.z < 40 && speed < 30)
-    if (now - m_leaderCoverCheckTime > 1.0f)
+    if (now - m_leaderCoverCheckTime > 1.0f || now < m_leaderCoverCheckTime)
     {
         m_leaderCoverCheckTime = now;
-        Vector lm = lpi->GetPlayerMaxs();
-        bool crouchedOrProned = (lm.z < 40.0f);
-        bool stationary = (leaderSpeed < 30.0f);
-
-        bool inCoverByNav = false;
-        if (g_Bots.m_coverPoints && g_Bots.CoverCount() > 0)
-        {
-            int leaderTeam = lpi->GetTeamIndex();
-            float searchR = insbot_cover_search_radius.GetFloat();
-            if (searchR < 100.0f) searchR = 100.0f;
-
-            // find freshest valid enemy from the leader's team's intel
-            Vector threatPos(0, 0, 0);
-            float newestTime = 0.0f;
-            for (int ti = 1; ti <= gpGlobals->maxClients; ti++)
-            {
-                if (!g_Intel[leaderTeam].enemy[ti].valid) continue;
-                float age = now - g_Intel[leaderTeam].enemy[ti].time;
-                if (age > insbot_intel_time.GetFloat()) continue;
-                if (g_Intel[leaderTeam].enemy[ti].time > newestTime)
-                {
-                    newestTime = g_Intel[leaderTeam].enemy[ti].time;
-                    threatPos = g_Intel[leaderTeam].enemy[ti].pos;
-                }
-            }
-
-            if (newestTime > 0.0f)
-            {
-                // we have a threat - check CoverPoints near the leader
-                for (int ci = 0; ci < g_Bots.CoverCount() && !inCoverByNav; ci++)
-                {
-                    const CoverPoint *cp = g_Bots.CoverAt(ci);
-                    if (!cp) continue;
-
-                    float dLeaderCand = sqrtf((cp->pos - leaderPos).LengthSqr());
-                    if (dLeaderCand > 60.0f) continue;   // must be close to the leader
-
-                    int sec = CoverSectorFor(cp->pos, threatPos);
-                    if (cp->blockMask[sec])
-                        inCoverByNav = true;   // a nearby cover point protects from the threat
-                }
-            }
-        }
-
         bool wasInCover = m_leaderInCover;
-        m_leaderInCover = inCoverByNav || (crouchedOrProned && stationary);
 
-        // Log state changes and draw indicator when insbot_draw is enabled
-        if (m_leaderInCover != wasInCover)
+        // Share the 1 Hz leader-in-cover check across all followers of the same leader.
+        if (m_squadLeaderIndex >= 1 && m_squadLeaderIndex <= 64
+            && now >= g_Bots.m_leaderInCoverTime[m_squadLeaderIndex]
+            && now - g_Bots.m_leaderInCoverTime[m_squadLeaderIndex] <= 1.0f)
         {
-            BotDbg("[insbots] leader %d cover=%d (nav=%d crouch=%d)",
-                   m_squadLeaderIndex, m_leaderInCover ? 1 : 0,
-                   inCoverByNav ? 1 : 0, (crouchedOrProned && stationary) ? 1 : 0);
+            m_leaderInCover = g_Bots.m_leaderInCoverCache[m_squadLeaderIndex];
+        }
+        else
+        {
+            Vector lm = lpi->GetPlayerMaxs();
+            bool crouchedOrProned = (lm.z < 40.0f);
+            bool stationary = (leaderSpeed < 30.0f);
+
+            bool inCoverByNav = false;
+            int leaderTeam = lpi->GetTeamIndex();
+            if (g_Bots.m_coverPoints && g_Bots.CoverCount() > 0
+                && leaderTeam >= 1 && leaderTeam <= 2)
+            {
+                Vector threatPos(0, 0, 0);
+                float newestTime = 0.0f;
+                float intelTime = insbot_intel_time.GetFloat();
+                for (int ti = 1; ti <= gpGlobals->maxClients; ti++)
+                {
+                    if (!g_Intel[leaderTeam].enemy[ti].valid) continue;
+                    float age = now - g_Intel[leaderTeam].enemy[ti].time;
+                    if (age > intelTime) continue;
+                    if (g_Intel[leaderTeam].enemy[ti].time > newestTime)
+                    {
+                        newestTime = g_Intel[leaderTeam].enemy[ti].time;
+                        threatPos = g_Intel[leaderTeam].enemy[ti].pos;
+                    }
+                }
+
+                if (newestTime > 0.0f)
+                {
+                    const float kLeaderCoverRadSq = 60.0f * 60.0f;
+                    if (g_Bots.m_coverGridCells && g_Bots.m_coverGridStart
+                        && g_Bots.m_coverGridW > 0 && g_Bots.m_coverGridH > 0)
+                    {
+                        int x0 = g_Bots.CoverGridCellX(leaderPos.x - 60.0f);
+                        int x1 = g_Bots.CoverGridCellX(leaderPos.x + 60.0f);
+                        int y0 = g_Bots.CoverGridCellY(leaderPos.y - 60.0f);
+                        int y1 = g_Bots.CoverGridCellY(leaderPos.y + 60.0f);
+                        for (int gy = y0; gy <= y1 && !inCoverByNav; gy++)
+                        {
+                            int rowBase = gy * g_Bots.m_coverGridW;
+                            for (int gx = x0; gx <= x1 && !inCoverByNav; gx++)
+                            {
+                                int cell = rowBase + gx;
+                                for (int k = g_Bots.m_coverGridStart[cell];
+                                     k < g_Bots.m_coverGridStart[cell + 1] && !inCoverByNav; k++)
+                                {
+                                    const CoverPoint *cp = g_Bots.CoverAt(g_Bots.m_coverGridCells[k]);
+                                    if (!cp) continue;
+                                    if ((cp->pos - leaderPos).LengthSqr() > kLeaderCoverRadSq) continue;
+                                    int sec = CoverSectorFor(cp->pos, threatPos);
+                                    if (cp->blockMask[sec]) inCoverByNav = true;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (int ci = 0; ci < g_Bots.CoverCount() && !inCoverByNav; ci++)
+                        {
+                            const CoverPoint *cp = g_Bots.CoverAt(ci);
+                            if (!cp) continue;
+                            if ((cp->pos - leaderPos).LengthSqr() > kLeaderCoverRadSq) continue;
+                            int sec = CoverSectorFor(cp->pos, threatPos);
+                            if (cp->blockMask[sec]) inCoverByNav = true;
+                        }
+                    }
+                }
+            }
+
+            m_leaderInCover = inCoverByNav || (crouchedOrProned && stationary);
+            if (m_squadLeaderIndex >= 1 && m_squadLeaderIndex <= 64)
+            {
+                g_Bots.m_leaderInCoverCache[m_squadLeaderIndex] = m_leaderInCover;
+                g_Bots.m_leaderInCoverTime[m_squadLeaderIndex] = now;
+            }
+            if (m_leaderInCover != wasInCover)
+            {
+                BotDbg("[insbots] leader %d cover=%d (nav=%d crouch=%d)",
+                       m_squadLeaderIndex, m_leaderInCover ? 1 : 0,
+                       inCoverByNav ? 1 : 0, (crouchedOrProned && stationary) ? 1 : 0);
+            }
         }
     }
 
@@ -293,13 +330,28 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                 threat = pos + Vector(cosf(rad) * 500.0f, sinf(rad) * 500.0f, 0.0f);
             }
         }
-        Vector coverSpot;
-        int coverTier;
-        if (ChooseCoverSpot(threat, coverSpot, coverTier))
+        if (!m_haveSquadCoverSpot || now >= m_nextSquadCoverPick || now < m_nextSquadCoverPick - 2.0f)
         {
-            float coverDist = xyd(pos, coverSpot);
+            Vector coverSpot;
+            int coverTier;
+            bool isLow = false;
+            m_nextSquadCoverPick = now + 0.75f;
+            if (ChooseCoverSpot(threat, coverSpot, coverTier, &isLow))
+            {
+                m_squadCoverSpot = coverSpot;
+                m_chosenCoverIsLow = isLow;
+                m_haveSquadCoverSpot = true;
+            }
+            else
+            {
+                m_haveSquadCoverSpot = false;
+            }
+        }
+        if (m_haveSquadCoverSpot)
+        {
+            float coverDist = xyd(pos, m_squadCoverSpot);
             if (coverDist > 40.0f)
-                MoveToward(coverSpot, fwd, side, buttons, view);
+                MoveToward(m_squadCoverSpot, fwd, side, buttons, view);
             else
             {
                 fwd = 0.0f; side = 0.0f;
@@ -539,7 +591,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                                                               &floorFilter, &floorTr);
                                         if (floorTr.fraction >= 1.0f) continue;   // no floor: off ledge
                                         cand = floorTr.endpos + Vector(0, 0, 2.0f);
-                                        if (!CanShootMarker(wp)) continue;
+                                        if (!CanShootFromTo(cand + Vector(0, 0, 60.0f), wp)) continue;
                                         float score = 200.0f - xyd(cand, pos);
                                         if (score > bestScore)
                                         {
@@ -550,27 +602,47 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                                     }
                             if (!m_haveSuppressRepos && g_NavMesh.IsLoaded())
                             {
-                                // Nav fallback: nearest standable area center with a
-                                // clear eye->marker ray (bounded radius, few traces).
-                                int best = -1;
-                                float bestD = 1e30f;
+                                // Nav fallback: collect up to 16 nearest areas within
+                                // searchR first, then trace area-eye -> marker in
+                                // nearest-first order so we run at most 16 traces.
                                 float searchR = insbot_cover_search_radius.GetFloat();
                                 if (searchR < 100.0f) searchR = 100.0f;
+                                const float minRSq = 40.0f * 40.0f;
+                                const float maxRSq = searchR * searchR;
+                                int candIdx[16];
+                                float candDSq[16];
+                                int nCand = 0;
                                 for (int ai = 0; ai < g_NavMesh.Count(); ai++)
                                 {
                                     const NavAreaData *na = g_NavMesh.Area(ai);
                                     if (!na) continue;
                                     float dz = pos.z - na->center.z;
                                     if (dz > 64.0f || dz < -64.0f) continue;
-                                    float d = xyd(na->center, pos);
-                                    if (d < 40.0f || d > searchR) continue;
-                                    if (!CanShootMarker(na->center)) continue;
-                                    if (d < bestD) { bestD = d; best = ai; }
+                                    float dx = na->center.x - pos.x;
+                                    float dy = na->center.y - pos.y;
+                                    float dSq = dx * dx + dy * dy;
+                                    if (dSq < minRSq || dSq > maxRSq) continue;
+                                    if (nCand == 16 && dSq >= candDSq[15]) continue;
+                                    int ins = (nCand < 16) ? nCand++ : 15;
+                                    while (ins > 0 && dSq < candDSq[ins - 1])
+                                    {
+                                        candIdx[ins] = candIdx[ins - 1];
+                                        candDSq[ins] = candDSq[ins - 1];
+                                        ins--;
+                                    }
+                                    candIdx[ins] = ai;
+                                    candDSq[ins] = dSq;
                                 }
-                                if (best >= 0)
+                                for (int k = 0; k < nCand; k++)
                                 {
-                                    m_suppressReposPoint = g_NavMesh.Area(best)->center;
-                                    m_haveSuppressRepos = true;
+                                    const NavAreaData *na = g_NavMesh.Area(candIdx[k]);
+                                    if (!na) continue;
+                                    if (CanShootFromTo(na->center + Vector(0, 0, 60.0f), wp))
+                                    {
+                                        m_suppressReposPoint = na->center;
+                                        m_haveSuppressRepos = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -722,28 +794,21 @@ void CInsBot::RunMove(float fwd, float side, int buttons, const QAngle &view)
     static int s_cmdSeq = 1;
 #ifdef _LINUX
     // CBasePlayer::UpdateButtonState reads/writes m_nButtons at 0x778.
-    // This removes the broad live entity-memory probe from Linux builds.
-    static int s_offset_nButtons = INS_LINUX_M_NBUTTONS;
+    static const int s_offset_nButtons = INS_LINUX_M_NBUTTONS;
 #else
-    static int s_offset_nButtons = -1;
+    // CBasePlayer::UpdateButtonState (server.dll sub_10103910) writes m_nButtons at 0x764.
+    static const int s_offset_nButtons = INSBOTS_WIN_M_NBUTTONS;
 #endif
-    static int s_probeStage = 0;
-    static int s_probeCandidates[100];
-    static int s_numCandidates = 0;
-
-    // Use highly unique combinations that the engine will not mask out. The
-    // movement bits must use INS's custom layout: stock bit 8 is +prone here.
-    const int PROBE_MASK_1 = 65536 | 131072 | INS_IN_FORWARD | INS_IN_MOVELEFT;
-    const int PROBE_MASK_2 = 65536 | 262144 | INS_IN_BACK | INS_IN_MOVERIGHT;
 
     float moveNow = gpGlobals ? gpGlobals->curtime : 0.0f;
-    UpdateRpgReload(moveNow, buttons);
+    if (m_wepIsRpg || m_rpgReloading)
+        UpdateRpgReload(moveNow, buttons);
     if (m_m203State != 0 && UseRealM203Reload())
     {
         buttons &= ~(INS_IN_SPRINT | INS_IN_ATTACK3);
         m_wantAds = false;
     }
-    else
+    else if (m_wepIsM16M203)
     {
         UpdateM203OrphanSights(moveNow, buttons);
     }
@@ -755,94 +820,53 @@ void CInsBot::RunMove(float fwd, float side, int buttons, const QAngle &view)
         buttons &= ~IN_ATTACK;
 
     // ===== IRONSIGHTS INPUT DRIVER =====
-    // Engine facts (verified by disassembly of the shipped server binaries):
-    //   * CWeaponINSBase::ItemPostFrame() calls ToggleIronsights() only when the
-    //     button-18 RELEASED edge is set (player+0x780 bit 18). Holding the bit
-    //     forever produces no edge, which is why the old continuous hold left
-    //     ADS at ~6% and sometimes latched it ON after the bot stopped aiming.
-    //   * CWeaponINSBase::CanTertiaryAttack() additionally requires the PRESSED
-    //     edge (player+0x77C bit 18).
-    //   * CINSPlayer::SetIronsightsState() sets bit 0 of GetPlayerFlags()
-    //     (AddPlayerFlag(1) / RemovePlayerFlag(1)), and IsMoveFrozen() is
-    //     (flags >> 1) & 1 -- so flag bit 0 is the shouldered (ADS) state.
-    // Emit a genuine press frame followed by a release frame on every intent
-    // transition, then re-pulse if the measured state still disagrees.
-    if (insbot_ads_mode.GetBool())
+    if (insbot_ads_mode.GetBool() && gpGlobals)
     {
-        static unsigned char s_adsPhase[64];      // 0=idle, 1=press queued, 2=release queued
-        static unsigned char s_adsLastWant[64];
-        static unsigned char s_adsInit[64];
-        static float         s_adsNextRetry[64];
-        static float         s_adsLastStep[64];
+        bool wantAds = m_wantAds;
+        IServerUnknown *u = m_edict ? m_edict->GetUnknown() : 0;
+        char *pPlayer = u ? (char*)u->GetBaseEntity() : 0;
+        bool haveState = (pPlayer != 0 && s_offset_m_IronsightsState >= 0);
+        bool isUp = haveState ? ((*(int*)(pPlayer + s_offset_m_IronsightsState) & 1) != 0) : false;
 
-        int slot = (int)(this - g_Bots.m_bots);
-        if (slot >= 0 && slot < 64)
+        if (!m_adsInit)
         {
-            bool wantAds = m_wantAds;
+            m_adsInit = true;
+            m_adsLastWant = wantAds;
+        }
 
-            IServerUnknown *u = m_edict ? m_edict->GetUnknown() : 0;
-            char *pPlayer = u ? (char*)u->GetBaseEntity() : 0;
-            // The engine-state check needs the audited offset; when it is
-            // unavailable the change-driven pulse still drives the toggle.
-            bool haveState = (pPlayer != 0 && s_offset_m_IronsightsState >= 0);
-            bool isUp = haveState ? ((*(int*)(pPlayer + s_offset_m_IronsightsState) & 1) != 0) : false;
-
-            if (!s_adsInit[slot])
+        bool stateDisagrees = !haveState || (wantAds != isUp);
+        if (wantAds != m_adsLastWant)
+        {
+            m_adsLastWant = wantAds;
+            if (stateDisagrees)
             {
-                s_adsInit[slot] = 1;
-                s_adsLastWant[slot] = wantAds ? 1 : 0;
+                m_adsPhase = 1;
+                m_adsNextRetry = moveNow + 0.30f;
             }
+        }
+        else if (haveState && wantAds != isUp
+                 && (moveNow >= m_adsNextRetry || moveNow < m_adsNextRetry - 2.0f))
+        {
+            m_adsPhase = 1;
+            m_adsNextRetry = moveNow + (wantAds ? 0.30f : 0.15f);
+        }
 
-            // An intent change only needs a toggle when the measured state
-            // actually disagrees. Pulsing unconditionally would toggle the
-            // sights ON when the raise had never succeeded and the bot then
-            // stopped aiming -- a spurious raise that only the retry undid.
-            bool stateDisagrees = !haveState || (wantAds != isUp);
-
-            if (wantAds != (s_adsLastWant[slot] != 0))
+        if (m_adsLastStep != moveNow)
+        {
+            m_adsLastStep = moveNow;
+            switch (m_adsPhase)
             {
-                s_adsLastWant[slot] = wantAds ? 1 : 0;
-                if (stateDisagrees)
-                {
-                    s_adsPhase[slot] = 1;
-                    s_adsNextRetry[slot] = gpGlobals->curtime + 0.30f;
-                }
-            }
-            // The retry exists only to recover a raise the weapon refused while
-            // it was mid-transition. It must stay gated on a READABLE state:
-            // without the offset (e.g. the Windows build) it cannot tell whether
-            // the toggle worked, and retrying blindly would flip the sights
-            // on/off every interval.
-            else if (haveState && wantAds != isUp && gpGlobals->curtime >= s_adsNextRetry[slot])
-            {
-                // The raise can be refused while the weapon is mid-transition
-                // (m_iIdleState != 0); retry, but not so fast that the retry
-                // toggles an already-correct state back off.
-                s_adsPhase[slot] = 1;
-                s_adsNextRetry[slot] = gpGlobals->curtime + (wantAds ? 0.30f : 0.15f);
-            }
-
-            // Advance the pulse at most once per simulation frame. RunMove is
-            // reachable from several branches in ThinkAlive (all but one return
-            // early), so this guard keeps a press and its release on separate
-            // engine ticks -- they must not collapse into the same command.
-            if (s_adsLastStep[slot] != gpGlobals->curtime)
-            {
-                s_adsLastStep[slot] = gpGlobals->curtime;
-                switch (s_adsPhase[slot])
-                {
-                    case 1:
-                        buttons |= INS_IN_ATTACK3;     // press frame
-                        s_adsPhase[slot] = 2;
-                        break;
-                    case 2:
-                        buttons &= ~INS_IN_ATTACK3;    // release frame -> engine toggles
-                        s_adsPhase[slot] = 0;
-                        break;
-                    default:
-                        buttons &= ~INS_IN_ATTACK3;
-                        break;
-                }
+                case 1:
+                    buttons |= INS_IN_ATTACK3;
+                    m_adsPhase = 2;
+                    break;
+                case 2:
+                    buttons &= ~INS_IN_ATTACK3;
+                    m_adsPhase = 0;
+                    break;
+                default:
+                    buttons &= ~INS_IN_ATTACK3;
+                    break;
             }
         }
     }
@@ -858,90 +882,13 @@ void CInsBot::RunMove(float fwd, float side, int buttons, const QAngle &view)
     cmd.upmove = 0;
     cmd.impulse = 0;
     cmd.hasbeenpredicted = false;
-
-    bool probing = false;
-    if (s_offset_nButtons == -1 && m_edict && !m_edict->IsFree() && m_edict->GetUnknown())
-    {
-        if (s_probeStage == 0) 
-        {
-            static int wait = 0;
-            if (++wait > 30) // Wait for entity state to stabilize after joining
-            {
-                cmd.buttons = PROBE_MASK_1;
-                s_probeStage = 1;
-                probing = true;
-            }
-            else cmd.buttons = buttons;
-        }
-        else if (s_probeStage == 2)
-        {
-            cmd.buttons = PROBE_MASK_2;
-            s_probeStage = 3;
-            probing = true;
-        }
-        else cmd.buttons = buttons;
-    }
-    else
-    {
-        cmd.buttons = buttons;
-    }
-
-    // Removed duplicate RunPlayerMove here to avoid 3x simulation per tick.
+    cmd.buttons = buttons;
 
     if (m_edict && !m_edict->IsFree() && m_edict->GetUnknown())
     {
         char *pPlayer = (char*)m_edict->GetUnknown()->GetBaseEntity();
         if (pPlayer)
         {
-            if (probing)
-            {
-                int *pInts = (int*)pPlayer;
-                if (s_probeStage == 1)
-                {
-                    // Safe memory read using OS page checks
-                    for (int i = 4; i < 4000; i++)
-                    {
-                        // If we cross a page boundary, ensure it's readable
-                        if ( (((unsigned int)&pInts[i]) & 0xFFF) == 0 )
-                        {
-                            // Poor man's page check: if the first byte of the page is unreadable, 
-                            // we would crash. But since we can't easily check without SEH/VirtualQuery,
-                            // we'll just limit the search to 1200 ints (4800 bytes) to be safer.
-                            // Actually, let's just break at 1500 to avoid risking multiple pages.
-                        }
-                        if (i > 1500) break;
-                        
-                        if (pInts[i] == PROBE_MASK_1 && s_numCandidates < 100)
-                            s_probeCandidates[s_numCandidates++] = i * (int)sizeof(int);
-                    }
-                    s_probeStage = 2;
-                }
-                else if (s_probeStage == 3)
-                {
-                    for (int i = 0; i < s_numCandidates; i++)
-                    {
-                        int offset = s_probeCandidates[i];
-                        if (*(int*)(pPlayer + offset) == PROBE_MASK_2)
-                        {
-                            s_offset_nButtons = offset;
-                            BotDbg("[insbots] m_nButtons EXACT offset found: 0x%X (%d)\n", offset, offset);
-                            break;
-                        }
-                    }
-                    if (s_offset_nButtons == -1)
-                    {
-                        BotDbg("[insbots] WARNING: m_nButtons offset NOT FOUND! Full-auto will bug out.\n");
-                        // Failed to find it, reset and try again in 100 ticks
-                        s_probeStage = 0;
-                        s_numCandidates = 0;
-                    }
-                }
-                if (s_numCandidates == 1)
-                {
-                    s_offset_nButtons = s_probeCandidates[0];
-                    BotDbg("[insbots] found m_nButtons reliably at offset %d\n", s_offset_nButtons);
-                }
-            }
 
             if (s_offset_nButtons > 0)
             {

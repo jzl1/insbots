@@ -294,44 +294,43 @@ bool CInsBot::HasWeapon(const char *weaponClass) const
 void CInsBot::MaybeSmokeEnemyGroup(float now, int myTeam)
 {
     if (!DMCompat_TeamIntelAllowed()) return;
+    if (myTeam < 1 || myTeam > 2) return;
+    if (m_nadeState != 0 || now < m_nextSmoke) return;
     if (!insbot_smoke.GetBool() || !insbot_smoke_group.GetBool()) return;
     if (!HasWeapon(insbot_smoke_weapon.GetString())) return;
-    if (m_nadeState != 0) return;                       // already throwing something
-    if (now < m_nextSmoke) return;                      // on cooldown
-    
+
     int minGroup = insbot_smoke_group_min.GetInt();
-    if (minGroup < 2) minGroup = 2; // Sanity check
+    if (minGroup < 2) minGroup = 2;
     float radius = insbot_smoke_group_radius.GetFloat();
     float radiusSq = radius * radius;
     float intelTime = insbot_intel_time.GetFloat();
-    
-    // Find clusters
+
+    // Compact live sightings once before clustering (avoids O(65*65) live checks).
+    Vector livePts[65];
+    int liveN = 0;
     for (int i = 1; i <= 65; i++)
     {
         if (!g_Intel[myTeam].enemy[i].valid) continue;
+        if (now - g_Intel[myTeam].enemy[i].time > intelTime) continue;
         if (!IntelEnemyIsLive(myTeam, i))
         {
             g_Intel[myTeam].enemy[i].valid = false;
             continue;
         }
-        if (now - g_Intel[myTeam].enemy[i].time > intelTime) continue;
-        
-        Vector center = g_Intel[myTeam].enemy[i].pos;
+        livePts[liveN++] = g_Intel[myTeam].enemy[i].pos;
+    }
+    if (liveN < minGroup) return;
+
+    for (int i = 0; i < liveN; i++)
+    {
+        const Vector &center = livePts[i];
         int count = 1;
         Vector sum = center;
-        
-        for (int j = 1; j <= 65; j++)
+
+        for (int j = 0; j < liveN; j++)
         {
             if (i == j) continue;
-            if (!g_Intel[myTeam].enemy[j].valid) continue;
-            if (!IntelEnemyIsLive(myTeam, j))
-            {
-                g_Intel[myTeam].enemy[j].valid = false;
-                continue;
-            }
-            if (now - g_Intel[myTeam].enemy[j].time > intelTime) continue;
-            
-            Vector p = g_Intel[myTeam].enemy[j].pos;
+            const Vector &p = livePts[j];
             float dx = p.x - center.x;
             float dy = p.y - center.y;
             float dz = p.z - center.z;
@@ -368,15 +367,13 @@ void CInsBot::MaybeSmokeEnemyGroup(float now, int myTeam)
 void CInsBot::MaybeSmokeObjective(float now, const ObjPoint *op, float dist, int myTeam)
 {
     if (DMCompat_IsActive()) return;
-    if (!op) return;
-    if (op->isEnclosed) return; // Indoor / basement objective: skip high-arc smoke throw
+    if (!op || op->isEnclosed) return;
+    if (m_nadeState != 0 || now < m_nextSmoke) return;
     if (!insbot_smoke.GetBool()) return;
+    if (dist > insbot_smoke_range.GetFloat()) return;
+    if (dist < op->radius * 0.5f) return;
+    if (g_Objectives.Relation(m_objGoal, myTeam) > 0) return;
     if (!HasWeapon(insbot_smoke_weapon.GetString())) return;
-    if (m_nadeState != 0) return;                       // already throwing something
-    if (now < m_nextSmoke) return;                      // on cooldown
-    if (g_Objectives.Relation(m_objGoal, myTeam) > 0) return;   // already ours: no need
-    if (dist > insbot_smoke_range.GetFloat()) return;   // too far to reach the point
-    if (dist < op->radius * 0.5f) return;               // basically standing on it already
 
     m_nextSmoke = now + insbot_smoke_cooldown.GetFloat();   // spend the window either way
     if (frand(0.0f, 1.0f) < insbot_smoke_chance.GetFloat())
@@ -420,6 +417,7 @@ void CInsBot::RestoreGrenadeWeapon()
 
 bool CInsBot::IsHoldingM203() const
 {
+    if (m_wepIsM16M203) return true;
     if (m_wp)
     {
         const WeaponProfile *wp = (const WeaponProfile *)m_wp;
@@ -432,7 +430,8 @@ bool CInsBot::IsHoldingM203() const
 bool CInsBot::CanM203Fire() const
 {
     if (!IsHoldingM203()) return false;
-    const WeaponProfile *m203Wp = WeaponFind("m203");
+    static const WeaponProfile *m203Wp = 0;
+    if (!m203Wp) m203Wp = WeaponFind("m203");
     if (!m203Wp) return false;
     int limit = CombatReserveMags(m203Wp);
     if (m_reloadMags[WC_GRENADE_LAUNCHER] >= limit) return false;
@@ -456,6 +455,7 @@ bool CInsBot::CanM203Fire() const
 
 bool CInsBot::IsHoldingRPG() const
 {
+    if (m_wepIsRpg) return true;
     if (m_wp)
     {
         const WeaponProfile *wp = (const WeaponProfile *)m_wp;
@@ -877,10 +877,13 @@ void CInsBot::UpdateM203(float now, int &buttons, QAngle &view)
     {
         m_m203State = M203_IDLE;
         m_m203FiredShot = false;
+        m_wpNextCheck = 0.0f;
+        m_wp = 0;
         return;
     }
 
-    const WeaponProfile *m203Wp = WeaponFind("m203");
+    static const WeaponProfile *m203Wp = 0;
+    if (!m203Wp) m203Wp = WeaponFind("m203");
     if (m203Wp) m_wp = m203Wp;
 
     SyncM203ReserveAmmo(weaponBase);
@@ -1066,17 +1069,16 @@ void CInsBot::UpdateM203(float now, int &buttons, QAngle &view)
 void CInsBot::MaybeM203Objective(float now, const ObjPoint *op, float dist, int myTeam)
 {
     if (DMCompat_IsActive() || !DMCompat_ExplosivesAllowed()) return;
-    if (!op) return;
-    if (op->isEnclosed) return; // Indoor / basement objective: skip high-arc artillery
-    if (!insbot_m203.GetBool() || !insbot_m203_obj.GetBool()) return;
-    if (!CanM203Fire()) return;
+    if (!op || op->isEnclosed) return;
     if (m_m203State != 0 || m_nadeState != 0) return;
     if (now < m_nextM203) return;
-    if (g_Objectives.Relation(m_objGoal, myTeam) > 0) return; // already ours
-
+    if (!insbot_m203.GetBool() || !insbot_m203_obj.GetBool()) return;
+    if (!IsHoldingM203()) return;
     float minR = insbot_m203_min_range.GetFloat();
     float maxR = insbot_m203_max_range.GetFloat();
     if (dist < minR || dist > maxR) return;
+    if (g_Objectives.Relation(m_objGoal, myTeam) > 0) return;
+    if (!CanM203Fire()) return;
 
     // Friendly fire safety check: verify no living friendly teammate is inside the objective
     if (playerinfomanager && engine && gpGlobals)
@@ -1182,10 +1184,12 @@ void CInsBot::UpdateGrenade(float now, const Vector &target, int &buttons, QAngl
         const char *held = m_info ? m_info->GetWeaponName() : 0;
         if (held && _stricmp(held, wanted))
         {
+            int finishedKind = m_nadeKind;
             m_preNadeWeapon[0] = 0;
             m_nadeState = 0;
             m_nadeKind = 0;
-            m_nextGrenade = now + insbot_grenade_cooldown.GetFloat();
+            if (finishedKind == 0)
+                m_nextGrenade = now + insbot_grenade_cooldown.GetFloat();
             return;
         }
 
@@ -1208,10 +1212,12 @@ void CInsBot::UpdateGrenade(float now, const Vector &target, int &buttons, QAngl
         const char *held = m_info ? m_info->GetWeaponName() : 0;
         if (held && _stricmp(held, wanted))
         {
+            int finishedKind = m_nadeKind;
             m_preNadeWeapon[0] = 0;
             m_nadeState = 0;
             m_nadeKind = 0;
-            m_nextGrenade = now + insbot_grenade_cooldown.GetFloat();
+            if (finishedKind == 0)
+                m_nextGrenade = now + insbot_grenade_cooldown.GetFloat();
         }
         else if (now >= m_nadeTimer)
         {

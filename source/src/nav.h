@@ -163,6 +163,7 @@ struct NavSearchNode
 {
     float          g, f;
     int            parent;
+    int            heapPos;
     unsigned int   openMark, closedMark;
 };
 
@@ -227,6 +228,16 @@ public:
             m_physicalPortalCache[i].valid = false;
             m_physicalPortalCache[i].tight = false;
             m_physicalPortalCache[i].halfSpan = 0.0f;
+        }
+        for (int i = 0; i < 512; i++)
+        {
+            m_physicalStepCache[i].mapHash = 0;
+            m_physicalStepCache[i].fromIdx = -1;
+            m_physicalStepCache[i].toIdx = -1;
+            m_physicalStepCache[i].sampleTime = 0.0f;
+            m_physicalStepCache[i].valid = false;
+            m_physicalStepCache[i].ok = false;
+            m_physicalStepCache[i].stepHeight = 0.0f;
         }
         for (int i = 0; i < 64; i++)
         {
@@ -437,6 +448,16 @@ private:
         float halfSpan;
     };
     mutable PhysicalPortalEntry m_physicalPortalCache[1024];
+    struct PhysicalStepEntry
+    {
+        unsigned int mapHash;
+        int fromIdx, toIdx;
+        float sampleTime;
+        bool valid;
+        bool ok;
+        float stepHeight;
+    };
+    mutable PhysicalStepEntry m_physicalStepCache[512];
     unsigned int m_mapHash;
 
     NavSearchContext m_searchContext;
@@ -471,6 +492,10 @@ private:
     void ResetPhysicalPortalCache();
     PhysicalPortalEntry &ResolvePhysicalPortalCacheEntry(unsigned int key,
                                                          int fromIdx, int toIdx) const;
+    PhysicalStepEntry &ResolvePhysicalStepCacheEntry(unsigned int key,
+                                                     int fromIdx, int toIdx) const;
+    bool ComputePortalMerged(int fromIdx, int toIdx, Vector &mid, Vector &axis,
+                             float &halfSpan) const;
     float EdgeCost(int fromIdx, int toIdx, int connSlot, int seed) const;
     bool SccReachable(int fromScc, int toScc) const;
     NavSearchResult SearchWithContext(int startIdx, int goalIdx, int seed,

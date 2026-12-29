@@ -128,6 +128,7 @@ static float s_flQuotaStartTime = 0.0f;
 static float s_flNextQuotaCheck = 0.0f;
 static float s_flNextQuotaAdd = 0.0f;
 static float s_flNextRosterSweep = 0.0f;
+static int   s_nObjRescanAttempts = 0;
 static float s_flQuotaStartupReleaseTime = 0.0f;
 static bool  s_bQuotaInitialBatchDone = false;
 bool g_HoldQuotaJoins = false;
@@ -1184,7 +1185,6 @@ public:
             bool resetOk = gameevents->AddListener(this, "round_reset", true);
             bool openOk = gameevents->AddListener(this, "round_unfrozen", true);
             bool endOk = gameevents->AddListener(this, "round_end", true);
-            gameevents->AddListener(this, "player_death", true);
             s_bRoundFreezeEventsReady = resetOk && openOk;
             if (!s_bRoundFreezeEventsReady)
             {
@@ -1193,6 +1193,9 @@ public:
             }
             else
                 Msg("[insbots] round freeze guard ready (round_reset/unfrozen, end=%d)\n", endOk ? 1 : 0);
+            // Register player_death after the freeze-event rollback so DM
+            // hotspot tracking and kill-refill remain active regardless.
+            gameevents->AddListener(this, "player_death", true);
         }
         
         InsBots_InitWeaponCvars();
@@ -1205,11 +1208,18 @@ public:
     {
         if (gameevents) gameevents->RemoveListener(this);
         s_bRoundFreezeEventsReady = false;
+        s_bLevelActive = false;
         g_RoundFrozen = false;
+        g_RoundFreezeTime = false;
+        g_HoldQuotaJoins = false;
         InsBots_SaveLearn();   // don't lose what the bots learned this session
         g_Bots.ResetBodyGracePlayers(true);
         g_Bots.KickAll();
         g_Bots.ClearAllReservations();
+        g_Turrets.RemoveAll();
+        TurretOverridesClear();
+        DMCompat_OnLevelShutdown();
+        Difficulty_ResetState();
         g_NavMesh.Free();
         // CRITICAL: remove our console command from the engine's list before the
         // DLL unloads, or the engine walks a dangling pointer on the next
@@ -1323,6 +1333,7 @@ public:
         s_flNextRosterSweep = 0.0f;
         s_flQuotaStartupReleaseTime = 0.0f;
         s_bQuotaInitialBatchDone = false;
+        s_nObjRescanAttempts = 0;
         g_HoldQuotaJoins = false;
         // A newly loaded level starts before the game's round_unfrozen event.
         // Only enable this state when both required event hooks registered;
@@ -1359,6 +1370,7 @@ public:
         s_flNextRosterSweep = s_flQuotaStartTime;
         s_flQuotaStartupReleaseTime = s_flQuotaStartTime;
         s_bQuotaInitialBatchDone = false;
+        s_nObjRescanAttempts = 0;
         g_HoldQuotaJoins = insbot_quota.GetInt() > 0;
         s_bLevelActive = true;
         Msg("[insbots] found %d objective(s) on this map\n", g_Objectives.Count());
@@ -1372,6 +1384,7 @@ public:
             DMCompat_FrameSync(gpGlobals->maxClients);
         if (simulating && gpGlobals)
         {
+            g_Objectives.RefreshLiveState(false);
             INSPROF_SCOPE(INSPROF_SMOKE);
             UpdateSmokeGrenades();
         }
@@ -1388,17 +1401,22 @@ public:
             {
                 s_flNextRosterSweep = now + 0.5f;
                 g_Bots.AdoptOrphans();
-                if (g_Objectives.Count() == 0) g_Objectives.ScanEntities(); // late-spawned ents
+                if (g_Objectives.Count() == 0 && !DMCompat_IsActive() && s_nObjRescanAttempts < 20)
+                {
+                    s_nObjRescanAttempts++;
+                    g_Objectives.ScanEntities(); // late-spawned ents
+                }
             }
 
             if (now >= s_flNextQuotaCheck)
             {
-                // Recheck every game frame so a completed startup batch releases
-                // together on the following FrameUpdate; replacements are paced.
-                s_flNextQuotaCheck = now;
+                // During startup staging/release hold, check every frame so the
+                // completed batch releases immediately; in steady state, pace to 4 Hz.
+                int want = insbot_quota.GetInt();
+                bool steadyState = (want <= 0) || (s_bQuotaInitialBatchDone && !g_HoldQuotaJoins);
+                s_flNextQuotaCheck = steadyState ? (now + 0.25f) : now;
                 int cap = BotCap();             // leaves 'reserve' slots for humans
                 int have = g_Bots.Count();
-                int want = insbot_quota.GetInt();
                 int reserved = g_Bots.GetReservationCount();
                 if (want > 0)
                 {
@@ -1497,7 +1515,7 @@ public:
         // fallback still governs. If a live run shows the bit is only ever
         // set for seated players, report it; do not "fix" it by adding a seat
         // check, which would silently disable the input.
-        if (simulating && gpGlobals && s_offset_m_IronsightsState >= 0)
+        if (simulating && gpGlobals && s_offset_m_IronsightsState >= 0 && g_Turrets.Count() > 0)
         {
             bool sampled = false;
             for (int ci = 1; ci <= gpGlobals->maxClients && !sampled; ci++)
@@ -1551,9 +1569,13 @@ public:
         g_Bots.BodyGraceClientDisconnect(pEntity);
         CInsBot *b = g_Bots.FindByEdict(pEntity);
         if (b) b->OnRemoved();
+        s_flNextQuotaCheck = 0.0f;
     }
 
-    virtual void ClientPutInServer(edict_t *pEntity, char const *playername) {}
+    virtual void ClientPutInServer(edict_t *pEntity, char const *playername)
+    {
+        s_flNextQuotaCheck = 0.0f;
+    }
     virtual void SetCommandClient(int index)
     {
         m_iClientCommandIndex = index;

@@ -327,6 +327,13 @@ void CInsBot::ThinkDeadReset(float now)
     g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
     m_recoilRise = 0; m_burstShots = 0; m_wp = 0; m_wpToggledMode = false; m_wpName[0] = 0;
     m_primaryWeaponName[0] = 0;
+    m_lastActiveWepIndex = 0;
+    m_hasSniperLoadoutValid = false; m_hasSniperLoadoutCache = false;
+    m_wepIsGrenadeOrMelee = false; m_wepIsRpg = false;
+    m_wepIsM16M203 = false; m_wepIsSniper = false;
+    m_nextGiveAmmo = 0.0f; m_nextGiveAmmoRpg = 0.0f;
+    m_haveSquadCoverSpot = false; m_nextSquadCoverPick = 0.0f;
+    m_nextWaterCheck = 0.0f; m_nextLowCeilingCheck = 0.0f; m_nextDoorwayHullCheck = 0.0f;
     m_haveHoldSpot = false; m_patrolling = false;
     m_holdUntil = 0.0f;
     ClearSniperPerchState();
@@ -370,20 +377,28 @@ void CInsBot::OnDMKillRefill()
 void CInsBot::ThinkWeaponAndAmmo(float now)
 {
     // Detect active weapon entity swaps immediately (e.g. ins_dm equipping a
-    // weighted random DM weapon one frame after spawn) so m_wp & CombatProfile
-    // update on frame 1 instead of waiting up to 0.5s.
+    // weighted random DM weapon one frame after spawn) and cache weapon-class
+    // flags on change so we don't run 10x strstr() every server tick.
+    bool activeWepChanged = false;
+    void *pBasePre = 0;
+    int weaponIndex = 0;
     if (s_offset_m_hActiveWeapon >= 0 && m_edict)
     {
         IServerUnknown *pUnkPre = m_edict->GetUnknown();
-        void *pBasePre = pUnkPre ? pUnkPre->GetBaseEntity() : 0;
+        pBasePre = pUnkPre ? pUnkPre->GetBaseEntity() : 0;
         if (pBasePre)
         {
             int curWepIdx = (*(int *)((char *)pBasePre + s_offset_m_hActiveWeapon)) & 0xFFF;
-            if (curWepIdx > 0 && curWepIdx < 2048 && curWepIdx != m_lastActiveWepIndex)
+            if (curWepIdx > 0 && curWepIdx < 2048)
             {
-                m_lastActiveWepIndex = curWepIdx;
-                m_wpNextCheck = 0.0f;
-                m_lastEngineClip = -1;
+                weaponIndex = curWepIdx;
+                if (curWepIdx != m_lastActiveWepIndex)
+                {
+                    m_lastActiveWepIndex = curWepIdx;
+                    m_wpNextCheck = 0.0f;
+                    m_lastEngineClip = -1;
+                    activeWepChanged = true;
+                }
             }
         }
     }
@@ -394,147 +409,133 @@ void CInsBot::ThinkWeaponAndAmmo(float now)
         m_wpNextCheck = now + 0.5f;
         const char *wn = m_info ? m_info->GetWeaponName() : 0;
         if (!wn || !wn[0]) wn = "default";
-        const WeaponProfile *found = WeaponFind(wn);
-        if (found && _stricmp(wn, m_wpName))
+        if (!m_wp || _stricmp(wn, m_wpName) != 0)
         {
-            _snprintf(m_wpName, sizeof(m_wpName), "%s", wn);
-            if (m_m203State != 0 && strstr(wn, "m16m203"))
+            const WeaponProfile *found = WeaponFind(wn);
+            if (found)
             {
-                const WeaponProfile *m203Wp = WeaponFind("m203");
-                m_wp = m203Wp ? m203Wp : found;
+                _snprintf(m_wpName, sizeof(m_wpName), "%s", wn);
+                bool isM16M203 = (strstr(wn, "m16m203") != 0);
+                if (m_m203State != 0 && isM16M203)
+                {
+                    static const WeaponProfile *s_m203Wp = 0;
+                    if (!s_m203Wp) s_m203Wp = WeaponFind("m203");
+                    m_wp = s_m203Wp ? s_m203Wp : found;
+                }
+                else
+                {
+                    m_wp = found;
+                }
+                m_wepIsM16M203 = isM16M203;
+                m_wepIsRpg = (found->combatClass == WC_RPG) || (strstr(wn, "rpg7") != 0);
+                m_wepIsSniper = ((found->flags & WF_SNIPER) != 0) || (strstr(wn, "sniper") != 0);
+                m_wpToggledMode = false;
+                m_fireAccum = 0.0f;
+                bool isPrimaryWeapon = (found->combatClass != WC_PISTOL)
+                                    && (!(found->flags & WF_LAUNCHER)
+                                        || found->combatClass == WC_RPG);
+                if (isPrimaryWeapon)
+                {
+                    _snprintf(m_primaryWeaponName, sizeof(m_primaryWeaponName), "%s", wn);
+                    m_hasSniperLoadoutCache = m_wepIsSniper;
+                    m_hasSniperLoadoutValid = true;
+                }
+                else if (!m_primaryWeaponName[0])
+                {
+                    m_hasSniperLoadoutCache = m_wepIsSniper;
+                    m_hasSniperLoadoutValid = true;
+                }
+                if (!HasSniperLoadout())
+                {
+                    ClearSniperPerchState();
+                }
             }
-            else
-            {
-                m_wp = found;
-            }
-            m_wpToggledMode = false;
-            m_fireAccum = 0.0f;
-            bool isPrimaryWeapon = (found->combatClass != WC_PISTOL)
-                                && (!(found->flags & WF_LAUNCHER)
-                                    || found->combatClass == WC_RPG);
-            if (isPrimaryWeapon)
-            {
-                _snprintf(m_primaryWeaponName, sizeof(m_primaryWeaponName), "%s", wn);
-            }
-            if (!HasSniperLoadout())
-            {
-                ClearSniperPerchState();
-            }
-            // No givecurrentammo here! The engine already gave us a full magazine on spawn.
         }
     }
     if (!m_wp) m_wp = &s_wpDefault;
 
     // ---- ammo sync: reads the true clip ammo from the engine memory ----
-    if (s_offset_m_hActiveWeapon >= 0 && s_offset_m_iClip1 >= 0)
+    if (pBasePre && weaponIndex > 0 && s_offset_m_iClip1 >= 0)
     {
-        IServerUnknown *pUnk = m_edict->GetUnknown();
-        if (pUnk)
+        edict_t *pWep = engine->PEntityOfEntIndex(weaponIndex);
+        if (pWep && !pWep->IsFree() && pWep->GetUnknown())
         {
-            void *pBase = pUnk->GetBaseEntity();
-            if (pBase)
+            if (activeWepChanged)
             {
-                int hWeapon = *(int*)((char*)pBase + s_offset_m_hActiveWeapon);
-                int weaponIndex = hWeapon & 0xFFF;
-                if (weaponIndex > 0 && weaponIndex < 2048)
+                IServerNetworkable *pNet = pWep->GetUnknown()->GetNetworkable();
+                const char *wepClass = pNet ? pNet->GetClassName() : 0;
+                m_wepIsGrenadeOrMelee = wepClass && (strstr(wepClass, "m67") || strstr(wepClass, "m18")
+                                      || strstr(wepClass, "rgd5") || strstr(wepClass, "anm14")
+                                      || strstr(wepClass, "f1") || strstr(wepClass, "grenade")
+                                      || strstr(wepClass, "smoke") || strstr(wepClass, "knife")
+                                      || strstr(wepClass, "c4"));
+                m_wepIsRpg = wepClass && (strstr(wepClass, "rpg7") != 0);
+                m_wepIsM16M203 = wepClass && (strstr(wepClass, "m16m203") != 0);
+            }
+
+            void *pWepBase = pWep->GetUnknown()->GetBaseEntity();
+            if (pWepBase && !m_wepIsRpg)
+            {
+                int clip = *(int*)((char*)pWepBase + s_offset_m_iClip1);
+                if (clip >= 0 && !m_wepIsGrenadeOrMelee)
                 {
-                    edict_t *pWep = engine->PEntityOfEntIndex(weaponIndex);
-                    if (pWep && !pWep->IsFree() && pWep->GetUnknown())
+                    const WeaponProfile *wp = (const WeaponProfile *)m_wp;
+                    if (wp && wp->mag > 0)
                     {
-                        IServerNetworkable *pNet = pWep->GetUnknown()->GetNetworkable();
-                        const char *wepClass = pNet ? pNet->GetClassName() : 0;
-                        bool isGrenadeOrMelee = wepClass && (strstr(wepClass, "m67") || strstr(wepClass, "m18")
-                                              || strstr(wepClass, "rgd5") || strstr(wepClass, "anm14")
-                                              || strstr(wepClass, "f1") || strstr(wepClass, "grenade")
-                                              || strstr(wepClass, "smoke") || strstr(wepClass, "knife")
-                                              || strstr(wepClass, "c4"));
-
-                        void *pWepBase = pWep->GetUnknown()->GetBaseEntity();
-                        bool isRpgWeapon = wepClass && (strstr(wepClass, "rpg7") != 0);
-                        if (pWepBase && !isRpgWeapon)
+                        int reserveClass = CombatClassForWeapon(wp);
+                        int reserveLimit = CombatReserveMags(wp);
+                        if (now > m_spawnTime + 1.0f && m_reloadMags[reserveClass] < reserveLimit)
                         {
-                            int clip = *(int*)((char*)pWepBase + s_offset_m_iClip1);
-                            if (clip >= 0 && !isGrenadeOrMelee)
+                            if (now > m_nextGiveAmmo || now < m_nextGiveAmmo - 10.0f)
                             {
-                                const WeaponProfile *wp = (const WeaponProfile *)m_wp;
-                                if (wp && wp->mag > 0)
-                                {
-                                    // 1. Grant reserve ammo only while this weapon class still
-                                    // has AI-budget magazines available. The reload budget itself
-                                    // is enforced below when the bot presses reload.
-                                    int reserveClass = CombatClassForWeapon(wp);
-                                    int reserveLimit = CombatReserveMags(wp);
-                                    if (now > m_spawnTime + 1.0f && m_reloadMags[reserveClass] < reserveLimit)
-                                    {
-                                        int rosterSlot = (int)(this - g_Bots.m_bots);
-                                        static float nextGiveAmmo[64] = {0};
-                                        if (rosterSlot >= 0 && rosterSlot < 64 && now > nextGiveAmmo[rosterSlot])
-                                        {
-                                            helpers->ClientCommand(m_edict, "givecurrentammo");
-                                            nextGiveAmmo[rosterSlot] = now + 5.0f;
-                                        }
-                                    }
-
-                                    // 2. Enslave ordinary firearm clips to the AI tracker. Launchers
-                                    // are intentionally excluded: their missile creation and weapon
-                                    // state are coupled, so rewriting the clip around PrimaryAttack
-                                    // can invalidate a newly launched projectile.
-                                    if (!(wp->flags & WF_LAUNCHER) && m_m203State == 0 && !IsM203SightsUp())
-                                    {
-                                        // If ins_dm refilled our clip externally (e.g. refill_on_kill)
-                                        // while not reloading, sync m_roundsFired down instead of
-                                        // overwriting the refilled magazine.
-                                        if (DMCompat_ShouldSyncKillRefill() && now >= m_reloadUntil
-                                            && m_lastEngineClip >= 0 && clip > m_lastEngineClip)
-                                        {
-                                            int refilledFired = wp->mag - clip;
-                                            if (refilledFired < 0) refilledFired = 0;
-                                            if (refilledFired < m_roundsFired[reserveClass])
-                                                m_roundsFired[reserveClass] = refilledFired;
-                                        }
-
-                                        int desiredClip = wp->mag - m_roundsFired[reserveClass];
-                                        if (desiredClip < 0) desiredClip = 0;
-
-                                        // If the AI is intentionally reloading, hold the engine clip at 0
-                                        // so it actually plays the reload animation safely.
-                                        if (now < m_reloadUntil)
-                                            desiredClip = 0;
-
-                                        *(int*)((char*)pWepBase + s_offset_m_iClip1) = desiredClip;
-                                    }
-                                }
-
-                                m_lastEngineClip = *(int*)((char*)pWepBase + s_offset_m_iClip1);
+                                helpers->ClientCommand(m_edict, "givecurrentammo");
+                                m_nextGiveAmmo = now + 5.0f;
                             }
                         }
-                        else if (pWepBase && isRpgWeapon)
+
+                        bool sightsUp = m_wepIsM16M203 && IsM203SightsUp();
+                        if (!(wp->flags & WF_LAUNCHER) && m_m203State == 0 && !sightsUp)
                         {
-                            // CWeaponRPG7 does not inherit CWeaponBallisticBase (m_iClip is
-                            // past the end of the entity). In real reload mode we sync
-                            // m_iAmmoCount directly; in legacy mode keep givecurrentammo.
-                            if (UseRealRpgReload())
+                            if (DMCompat_ShouldSyncKillRefill() && now >= m_reloadUntil
+                                && m_lastEngineClip >= 0 && clip > m_lastEngineClip)
                             {
-                                SyncRpgReserveAmmo(pWepBase);
+                                int refilledFired = wp->mag - clip;
+                                if (refilledFired < 0) refilledFired = 0;
+                                if (refilledFired < m_roundsFired[reserveClass])
+                                    m_roundsFired[reserveClass] = refilledFired;
                             }
-                            else
+
+                            int desiredClip = wp->mag - m_roundsFired[reserveClass];
+                            if (desiredClip < 0) desiredClip = 0;
+                            if (now < m_reloadUntil)
+                                desiredClip = 0;
+
+                            *(int*)((char*)pWepBase + s_offset_m_iClip1) = desiredClip;
+                        }
+                    }
+
+                    m_lastEngineClip = *(int*)((char*)pWepBase + s_offset_m_iClip1);
+                }
+            }
+            else if (pWepBase && m_wepIsRpg)
+            {
+                if (UseRealRpgReload())
+                {
+                    SyncRpgReserveAmmo(pWepBase);
+                }
+                else
+                {
+                    const WeaponProfile *wp = (const WeaponProfile *)m_wp;
+                    if (wp)
+                    {
+                        int reserveClass = CombatClassForWeapon(wp);
+                        int reserveLimit = CombatReserveMags(wp);
+                        if (now > m_spawnTime + 1.0f && m_reloadMags[reserveClass] < reserveLimit)
+                        {
+                            if (now > m_nextGiveAmmoRpg || now < m_nextGiveAmmoRpg - 10.0f)
                             {
-                                const WeaponProfile *wp = (const WeaponProfile *)m_wp;
-                                if (wp)
-                                {
-                                    int reserveClass = CombatClassForWeapon(wp);
-                                    int reserveLimit = CombatReserveMags(wp);
-                                    if (now > m_spawnTime + 1.0f && m_reloadMags[reserveClass] < reserveLimit)
-                                    {
-                                        int rosterSlot = (int)(this - g_Bots.m_bots);
-                                        static float nextGiveAmmoRpg[64] = {0};
-                                        if (rosterSlot >= 0 && rosterSlot < 64 && now > nextGiveAmmoRpg[rosterSlot])
-                                        {
-                                            helpers->ClientCommand(m_edict, "givecurrentammo");
-                                            nextGiveAmmoRpg[rosterSlot] = now + 5.0f;
-                                        }
-                                    }
-                                }
+                                helpers->ClientCommand(m_edict, "givecurrentammo");
+                                m_nextGiveAmmoRpg = now + 5.0f;
                             }
                         }
                     }
@@ -897,13 +898,6 @@ void CInsBot::ThinkAlive()
         if (gpGlobals->tickcount % 20 == 0)
             buttons |= IN_JUMP | IN_DUCK; // Force them out of prone using jump/duck
     }
-    else if (!(buttons & IN_DUCK) && fwd > 50.0f && !CeilingLowAt(pos))
-    {
-        if (m_info->GetPlayerMaxs().z < 50.0f)
-        {
-            buttons |= IN_JUMP;
-        }
-    }
 
     bool engaging = false;
 
@@ -1044,26 +1038,22 @@ void CInsBot::ThinkAlive()
             }
             else if (vCanFire && IsHoldingM203())
             {
-                if (UseRealM203Reload())
+                if (insbot_m203.GetBool() && now >= m_nextM203 && m_nadeState == 0
+                    && vdist >= insbot_m203_min_range.GetFloat() && vdist <= insbot_m203_max_range.GetFloat()
+                    && CanM203Fire())
                 {
-                    if (insbot_m203.GetBool() && CanM203Fire() && now >= m_nextM203 && m_nadeState == 0
-                        && vdist >= insbot_m203_min_range.GetFloat() && vdist <= insbot_m203_max_range.GetFloat())
+                    StartM203(now, vehTarget);
+                    if (m_m203State != 0)
                     {
-                        StartM203(now, vehTarget);
-                        if (m_m203State != 0)
-                        {
-                            UpdateM203(now, buttons, view);
-                            RunMove(0.0f, 0.0f, buttons, view);
-                            return;
-                        }
+                        UpdateM203(now, buttons, view);
+                        m_pendingFwd = 0.0f; m_pendingSide = 0.0f;
+                        m_pendingButtons = buttons; m_pendingView = view; m_hasPending = true;
+                        RunMove(0.0f, 0.0f, buttons, view);
+                        return;
                     }
-                    if (insbot_target_vehicles.GetInt() < 2)
-                        vCanFire = false;
                 }
-                else
-                {
-                    if (!CanM203Fire() || now < m_nextM203) vCanFire = false;
-                }
+                if (insbot_target_vehicles.GetInt() < 2)
+                    vCanFire = false;
             }
 
             if (vCanFire)
@@ -1071,6 +1061,8 @@ void CInsBot::ThinkAlive()
                 buttons |= IN_ATTACK;
             }
 
+            m_pendingFwd = 0.0f; m_pendingSide = 0.0f;
+            m_pendingButtons = buttons; m_pendingView = view; m_hasPending = true;
             RunMove(0.0f, 0.0f, buttons, view);
             return;
         }
@@ -1235,9 +1227,10 @@ void CInsBot::ThinkAlive()
         // Only consider a grenade for a FAR enemy, once per cooldown window, and
         // even then only with a low probability - so bots shoot by default and
         // only occasionally lob a grenade to flush a distant/hiding target.
-        if (dmExplosivesOk && !targetProtected && m_nadeState == 0 && m_m203State == 0 && CanM203Fire() && insbot_m203.GetBool() && now >= m_nextM203
+        if (dmExplosivesOk && !targetProtected && m_nadeState == 0 && m_m203State == 0
+            && insbot_m203.GetBool() && m_wepIsM16M203 && now >= m_nextM203
             && dist >= insbot_m203_min_range.GetFloat() && dist <= insbot_m203_max_range.GetFloat()
-            && reactionDone && losNow && !m_firing && m_reloadUntil <= now)
+            && reactionDone && losNow && !m_firing && m_reloadUntil <= now && CanM203Fire())
         {
             m_nextM203 = now + insbot_m203_cooldown.GetFloat();
             if (frand(0.0f, 1.0f) < insbot_m203_chance.GetFloat())
@@ -1246,9 +1239,10 @@ void CInsBot::ThinkAlive()
                 StartM203(now, gt);
             }
         }
-        else if (dmExplosivesOk && !targetProtected && m_nadeState == 0 && m_m203State == 0 && insbot_grenades.GetBool() && now >= m_nextGrenade && HasWeapon(GrenadeName())
+        else if (dmExplosivesOk && !targetProtected && m_nadeState == 0 && m_m203State == 0
+            && insbot_grenades.GetBool() && now >= m_nextGrenade
             && dist >= insbot_grenade_min_range.GetFloat() && reactionDone
-            && losNow && aimed && !m_firing && m_reloadUntil <= now)
+            && losNow && aimed && !m_firing && m_reloadUntil <= now && HasWeapon(GrenadeName()))
         {
             if (frand(0.0f, 1.0f) < insbot_grenade_chance.GetFloat())
             {
@@ -1270,6 +1264,8 @@ void CInsBot::ThinkAlive()
         {
             UpdateM203(now, buttons, view);
             fwd = 0; side = 0;
+            m_pendingFwd = fwd; m_pendingSide = side;
+            m_pendingButtons = buttons; m_pendingView = view; m_hasPending = true;
             RunMove(fwd, side, buttons, view);
             return;
         }
@@ -1282,7 +1278,6 @@ void CInsBot::ThinkAlive()
             {
                 if (dist < insbot_close_range.GetFloat())
                 {
-                    // Enemy in knife range (<200u): draw sidearm for close-quarters combat
                     m_onSidearm = true;
                     m_sidearmTemporary = true;
                     if (m_ctrl) m_ctrl->SetActiveWeapon(SidearmName());
@@ -1291,7 +1286,6 @@ void CInsBot::ThinkAlive()
                 }
                 else if (!CanRPGFire())
                 {
-                    // All RPG reserve rockets exhausted: switch permanently to sidearm
                     m_onSidearm = true;
                     m_sidearmTemporary = false;
                     if (m_ctrl) m_ctrl->SetActiveWeapon(SidearmName());
@@ -1300,13 +1294,13 @@ void CInsBot::ThinkAlive()
                 }
                 else
                 {
-                    bool teamClear = !IsTeammateInLineOfFire(EyePos(), m_enemyLastPos);
                     float muzzlePitchError = wantPitch - (view.x - m_recoilRise);
                     bool sprayAimed = (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f
                                        && muzzlePitchError < 18.0f && muzzlePitchError > -18.0f);
                     bool canFireRPG = fireLosNow && inWeaponRange && aimed && sprayAimed
-                                   && reactionDone && teamClear && IsRpgReadyToFire(now)
-                                   && !targetProtected && dmExplosivesOk;
+                                   && reactionDone && IsRpgReadyToFire(now)
+                                   && !targetProtected && dmExplosivesOk
+                                   && !IsTeammateInLineOfFire(FireEyePos(now < m_crouchFireUntil), target);
 
                     if (canFireRPG)
                     {
@@ -1323,8 +1317,6 @@ void CInsBot::ThinkAlive()
             else
             {
                 // ---- Standard Firearms Combat & Fire Control ----
-                // Covering fire owns the magazine for the whole order window:
-                // threshold top-offs are deferred; only an EMPTY mag reloads.
                 const bool coverFireActive = IsSquadFollower() && m_squadOrder == SQUAD_ORDER_SUPPRESS;
                 const char *pol = insbot_firemode.GetString();
                 int mode = FM_SEMI;
@@ -1334,23 +1326,16 @@ void CInsBot::ThinkAlive()
                 else if (!_stricmp(pol, "burst") && (wp->modes & FM_BURST)) mode = FM_BURST;
                 m_fireMode = mode;
 
-                // per-round cadence and burst shape from the profile
                 int   rpm    = (mode == FM_BURST && wp->burstRpm) ? wp->burstRpm : wp->rpm;
                 if (rpm < 30) rpm = 30;
-                float cyc    = 60.0f / (float)rpm;                    // seconds/round
+                float cyc    = 60.0f / (float)rpm;
                 int   burstN = (mode == FM_AUTO) ? 10 : (mode == FM_BURST ? 3 : 1);
 
-                // ---- recoil control factor: how well the bot fights the kick ----
                 float control = CombatRecoilControl(combat, combatAimError);
 
-                // ---- fire control: fresh this-frame LOS, aimed, reacted, not reloading ----
                 bool isM203 = IsHoldingM203();
                 bool useIronsights = insbot_ironsights.GetBool() && engaging && (dist > 300.0f) && !isM203;
 
-                // ADS INTENT ONLY. The ATTACK3 press/release pulse is generated in
-                // RunMove: CWeaponINSBase::ItemPostFrame() drives ToggleIronsights()
-                // off the button-18 RELEASED edge, so a continuously held bit can
-                // never raise the sights while the bot is engaging.
                 if (useIronsights) {
                     if (!m_ironsights) {
                         m_ironsights = true;
@@ -1363,17 +1348,22 @@ void CInsBot::ThinkAlive()
 
                 bool ironsightsReady = !useIronsights || (now >= m_ironsightTime + 0.4f);
 
-                bool teamClear = !IsTeammateInLineOfFire(EyePos(), m_enemyLastPos);
                 float muzzlePitchError = wantPitch - (view.x - m_recoilRise);
                 bool sprayAimed = (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f
                                    && muzzlePitchError < 18.0f && muzzlePitchError > -18.0f);
                 bool hasAmmo = (GetClipRemaining() > 0);
-                // Fix L-2 / slow-fire: suppression relaxes LOS/range/reaction gates
-                // so the native burst machinery suppresses the marked point through
-                // the normal pipeline (rounds counted, reloads happen).
                 bool suppress = m_suppressFire || suppressCombat;
-                bool canStartFire   = (fireLosNow || suppress) && (inWeaponRange || suppress) && aimed && sprayAimed && (reactionDone || suppress) && (m_reloadUntil <= now) && hasAmmo && ironsightsReady && teamClear && !targetProtected;
-                bool canSustainFire = (fireLosNow || suppress) && (inWeaponRange || suppress) && sprayAimed && (m_reloadUntil <= now) && hasAmmo && ironsightsReady && teamClear && !targetProtected;
+                bool baseFireReady = (fireLosNow || suppress) && (inWeaponRange || suppress)
+                                  && sprayAimed && (m_reloadUntil <= now) && hasAmmo
+                                  && ironsightsReady && !targetProtected;
+                bool wantStartFire = !m_firing && baseFireReady && aimed && (reactionDone || suppress) && (now >= m_fireStateEnd);
+                bool needTeamCheck = wantStartFire || (m_firing && baseFireReady);
+                // Only run the friendly-fire TraceRay when we actually intend
+                // to start or sustain fire, and trace to the resolved aim point.
+                bool teamClear = !needTeamCheck
+                               || !IsTeammateInLineOfFire(FireEyePos(now < m_crouchFireUntil), target);
+                bool canStartFire   = wantStartFire && teamClear;
+                bool canSustainFire = baseFireReady && teamClear;
 
                 if (!m_firing && canStartFire && now >= m_fireStateEnd)
                 {
@@ -1728,14 +1718,12 @@ void CInsBot::ThinkAlive()
                     {
                         int t = COVER_NONE;
                         Vector spotTmp;
-                        if (ChooseCoverSpot(threat, spotTmp, t))
+                        bool lowTmp = false;
+                        if (ChooseCoverSpot(threat, spotTmp, t, &lowTmp))
                         {
-                            // If this is proactive cover (not critically hurt), cap the dash to 350u.
-                            // Running farther than 350u across open ground leaves the bot exposed too long.
                             float candDist = xyd(pos, spotTmp);
                             if (proactiveCover && candDist > 350.0f)
                             {
-                                // Cover is too far; release ownership and stay in place
                                 g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
                                 found = false;
                                 if (insbot_debug.GetBool())
@@ -1745,12 +1733,7 @@ void CInsBot::ThinkAlive()
                             else
                             {
                                 m_coverSpot = spotTmp;
-                                for (int ci = 0; ci < g_Bots.CoverCount(); ++ci)
-                                {
-                                    const CoverPoint *cpv = g_Bots.CoverAt(ci);
-                                    if (cpv && cpv->pos.x == m_coverSpot.x && cpv->pos.y == m_coverSpot.y)
-                                    { t = cpv->tier; chosenLow = cpv->isLowOnly != 0; break; }
-                                }
+                                chosenLow = lowTmp;
                                 found = true;
                             }
                         }
@@ -1996,6 +1979,8 @@ void CInsBot::ThinkAlive()
             if (m_nadeState == 2)
             {
                 fwd = 0; side = 0;
+                m_pendingFwd = fwd; m_pendingSide = side;
+                m_pendingButtons = buttons; m_pendingView = view;
                 RunMove(fwd, side, buttons, view);
                 return;
             }
@@ -2004,6 +1989,8 @@ void CInsBot::ThinkAlive()
         {
             UpdateM203(now, buttons, view);
             fwd = 0; side = 0;
+            m_pendingFwd = fwd; m_pendingSide = side;
+            m_pendingButtons = buttons; m_pendingView = view;
             RunMove(fwd, side, buttons, view);
             return;
         }
@@ -2203,7 +2190,6 @@ void CInsBot::ThinkAlive()
                         int desired = g_NavMesh.RandomArea();
                         const NavAreaData *da = g_NavMesh.Area(desired);
                         int startArea = CurrentArea(pos);
-                        if (startArea < 0) startArea = g_NavMesh.FindArea(pos);
                         if (startArea < 0) startArea = g_NavMesh.FindNearestArea(pos);
                         if (da && startArea >= 0)
                             m_goalArea = g_NavMesh.FindClosestReachableArea(startArea, da->center);
@@ -2426,7 +2412,6 @@ void CInsBot::ThinkAlive()
                                     int desired = g_NavMesh.RandomArea();
                                     const NavAreaData *da = g_NavMesh.Area(desired);
                                     int startArea = CurrentArea(pos);
-                                    if (startArea < 0) startArea = g_NavMesh.FindArea(pos);
                                     if (startArea < 0) startArea = g_NavMesh.FindNearestArea(pos);
                                     if (da && startArea >= 0)
                                         m_goalArea = g_NavMesh.FindClosestReachableArea(startArea, da->center);
@@ -2589,12 +2574,13 @@ overwatch_done:
             doorwaySprintAllowed = false;
     }
 
-    bool inWater = false;
-    if (enginetrace)
+    bool inWater = m_inWaterCache;
+    if (enginetrace && (now >= m_nextWaterCheck || now < m_nextWaterCheck - 1.0f))
     {
+        m_nextWaterCheck = now + 0.15f;
         int contents = enginetrace->GetPointContents(pos + Vector(0, 0, 16.0f));
-        if (contents & (CONTENTS_WATER | CONTENTS_SLIME))
-            inWater = true;
+        m_inWaterCache = (contents & (CONTENTS_WATER | CONTENTS_SLIME)) != 0;
+        inWater = m_inWaterCache;
     }
     // In water, strictly suppress sprint and clamp forward speed to smooth wading
     if (inWater)
@@ -2627,6 +2613,8 @@ overwatch_done:
     float unstuckYaw = m_haveLastNavMoveYaw ? m_lastNavMoveYaw : m_headingYaw;   // jiggle axis: path direction when available
     if (UpdateBodyNoCollide(pos, now))
     {
+        m_pendingFwd = 0.0f; m_pendingSide = 0.0f;
+        m_pendingButtons = 0; m_pendingView = view; m_hasPending = true;
         RunMove(0.0f, 0.0f, 0, view);
         return;
     }

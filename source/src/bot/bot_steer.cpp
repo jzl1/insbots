@@ -105,6 +105,7 @@ struct PortalTransitBotState
     PortalTransitSegment segment;
     unsigned int pathSerial;
     bool cacheValid;
+    bool cacheHasSegment;
     unsigned int cachePathSerial;
     int cacheCursor, cachePathLen;
     float cacheTime;
@@ -1248,7 +1249,11 @@ void MoveAtWorldYaw(float worldYaw, float viewYaw, float speed,
 }
 bool CInsBot::UpdateCrowdTransitGrace(const Vector &pos, float now)
 {
-    int mySlot = (int)(this - g_Bots.m_bots);
+    if (DMCompat_IsFFA())
+    {
+        EndCrowdTransitGrace();
+        return false;
+    }
     if (!g_NavMesh.IsLoaded() || m_pathLen <= 0 || m_pathCursor <= 0
         || m_pathCursor >= m_pathLen)
     {
@@ -1258,61 +1263,59 @@ bool CInsBot::UpdateCrowdTransitGrace(const Vector &pos, float now)
         return false;
     }
 
-    PortalTransitSegment seg;
-    Vector crowdEntry(0, 0, 0);
+    // Cache the upcoming narrow-edge scan per (pathSerial, pathCursor) for
+    // 0.25s instead of probing up to 17 edges every tick.
     bool haveTightSegment = false;
-    float bestEntryDist = 3.4e38f;
-    // A crowd has to become nonblocking before it compresses into the mouth,
-    // not only after every hull has reached the active edge. Scan a short
-    // path-local window for a genuinely narrow raw edge and activate within a
-    // local approach radius. Wide drops and open-room NAV tessellation never
-    // qualify, regardless of their edge type.
-    int scanEnd = m_pathCursor + 16;
-    if (scanEnd >= m_pathLen) scanEnd = m_pathLen - 1;
-    for (int look = m_pathCursor; look <= scanEnd; look++)
+    if (m_crowdGraceCacheSerial == m_pathSerial
+        && m_crowdGraceCacheCursor == m_pathCursor
+        && now >= m_crowdGraceCacheTime
+        && now - m_crowdGraceCacheTime <= 0.25f)
     {
-        PortalTransitEdgeInfo edge;
-        if (!GetTransitEdgeInfo(m_path[look - 1], m_path[look], edge))
-            continue;
-        if (edge.halfSpan <= 0.0f || edge.halfSpan >= 32.0f)
-            continue;
-        float d = PortalHorizontalDist(pos, edge.entry);
-        if (d > 1000.0f || d >= bestEntryDist)
-            continue;
-
-        PortalTransitSegment candidate;
-        if (!BuildPortalTransitSegment(m_path, m_pathLen, look, candidate))
-            continue;
-        seg = candidate;
-        crowdEntry = edge.entry;
-        bestEntryDist = d;
-        haveTightSegment = true;
+        haveTightSegment = m_crowdGraceCacheTight;
     }
-    // Dense groups need collision grace even between named portals. A stacked
-    // spawn or a column compressing toward the next choke otherwise spends the
-    // whole approach shoving hulls instead of making forward progress.
-    // In FFA there are no teammates to group-transit with.
-    if (DMCompat_IsFFA())
+    else
     {
-        EndCrowdTransitGrace();
-        return false;
+        int scanEnd = m_pathCursor + 16;
+        if (scanEnd >= m_pathLen) scanEnd = m_pathLen - 1;
+        for (int look = m_pathCursor; look <= scanEnd; look++)
+        {
+            PortalTransitEdgeInfo edge;
+            if (!GetTransitEdgeInfo(m_path[look - 1], m_path[look], edge))
+                continue;
+            if (edge.halfSpan <= 0.0f || edge.halfSpan >= 32.0f)
+                continue;
+            if (PortalHorizontalDist(pos, edge.entry) <= 1000.0f)
+            {
+                haveTightSegment = true;
+                break;
+            }
+        }
+        m_crowdGraceCacheSerial = m_pathSerial;
+        m_crowdGraceCacheCursor = m_pathCursor;
+        m_crowdGraceCacheTime = now;
+        m_crowdGraceCacheTight = haveTightSegment;
     }
 
     int nearbyCrowd = 1;
-    for (int i = 0; i < 64; i++)
+    if (!haveTightSegment)
     {
-        if (i == (int)(this - g_Bots.m_bots)) continue;
-        CInsBot *other = &g_Bots.m_bots[i];
-        if (!other->m_inUse || !other->m_info || other->m_info->IsDead())
-            continue;
-        if (other->m_info->GetTeamIndex() != m_info->GetTeamIndex())
-            continue;
-        Vector op = other->m_info->GetAbsOrigin();
-        float dx = op.x - pos.x;
-        float dy = op.y - pos.y;
-        if (dx * dx + dy * dy <= 400.0f * 400.0f
-            && fabsf(op.z - pos.z) <= 120.0f)
-            nearbyCrowd++;
+        int mySlot = (int)(this - g_Bots.m_bots);
+        int myTeam = m_info ? m_info->GetTeamIndex() : 0;
+        for (int i = 0; i < 64 && nearbyCrowd < 4; i++)
+        {
+            if (i == mySlot) continue;
+            CInsBot *other = &g_Bots.m_bots[i];
+            if (!other->m_inUse || !other->m_info || other->m_info->IsDead())
+                continue;
+            if (other->m_info->GetTeamIndex() != myTeam)
+                continue;
+            Vector op = other->m_info->GetAbsOrigin();
+            float dx = op.x - pos.x;
+            float dy = op.y - pos.y;
+            if (dx * dx + dy * dy <= 400.0f * 400.0f
+                && fabsf(op.z - pos.z) <= 120.0f)
+                nearbyCrowd++;
+        }
     }
     if (!haveTightSegment && nearbyCrowd < 4)
     {
@@ -1349,14 +1352,15 @@ int CInsBot::UpdatePortalTransit(const Vector &pos, float viewYaw,
                  && now < st.cacheTime + 0.35f;
     if (cacheHit)
     {
-        seg = st.cached;
-        haveSegment = true;
+        haveSegment = st.cacheHasSegment;
+        if (haveSegment) seg = st.cached;
     }
     else
     {
         haveSegment = BuildPortalTransitSegment(m_path, m_pathLen, m_pathCursor,
                                                 seg);
-        st.cacheValid = haveSegment;
+        st.cacheValid = true;
+        st.cacheHasSegment = haveSegment;
         st.cachePathSerial = m_pathSerial;
         st.cacheCursor = m_pathCursor;
         st.cachePathLen = m_pathLen;
@@ -2226,19 +2230,16 @@ bool CInsBot::SteerAroundVehicle(float moveYaw, float viewYaw,
 
     float yr = moveYaw * (3.14159265f / 180.0f);
     Vector dir(cosf(yr), sinf(yr), 0);
-    Vector from = pos + Vector(0, 0, 36);
+    // Standing hull mins=(-16,-16,0), maxs=(16,16,72) starts at feet (pos),
+    // not pos+36 (which swept [z+36..z+108] above the bot's head).
+    Vector from = pos;
 
-    // Hull sweep, not a centre ray: a waist ray can clear an obstacle the
-    // bot's body would hit, which is the documented reason SideStepOpen
-    // sweeps (bot_recover.cpp:349-353).
     CTraceFilterSteerObstacles filter( this );
     Ray_t ray; trace_t tr;
     ray.Init(from, from + dir * INS_VEHICLE_PROBE_DIST,
              Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
     enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &tr);
 
-    // Only a vehicle is this controller's business. A wall, a closed door or
-    // a player is the existing logic's problem.
     if (tr.fraction >= 1.0f || !tr.m_pEnt) return false;
 
     IServerUnknown *unk = (IServerUnknown *)tr.m_pEnt;
@@ -2246,22 +2247,19 @@ bool CInsBot::SteerAroundVehicle(float moveYaw, float viewYaw,
     ServerClass *sc = net ? net->GetServerClass() : 0;
     if (!sc || !IsDriveableClass( sc->GetName() )) return false;
 
-    // Episode anchoring: the shoulders are measured from the heading held
-    // when the episode BEGAN, never from a heading a previous deflection
-    // already moved the bot to. Measuring from the deflected heading adds
-    // another 60 degrees per re-probe and produced a 6-value spin at speed 0.
-    bool baseFresh = (now - m_steerBaseTime) <= 0.75f
-                  && m_steerLastYaw == m_headingYaw;
+    // Anchor vehicle episodes on the live nav moveYaw (not stale m_headingYaw)
+    // using dedicated episode fields so SteerRoam/SteerToPoint cannot collide.
+    bool baseFresh = (now >= m_vehicleBaseTime)
+                  && (now - m_vehicleBaseTime) <= 0.75f;
     if (!baseFresh)
     {
-        m_steerBaseYaw = m_headingYaw;
-        m_steerLastYaw = m_headingYaw;
+        m_vehicleBaseYaw = moveYaw;
+        m_vehicleLastYaw = moveYaw;
     }
-    float baseYaw = m_steerBaseYaw;
+    float baseYaw = m_vehicleBaseYaw;
 
-    // Measure both shoulders. A shoulder must clear enough of the probe to
-    // actually be walked, and must clear the floor too - the lateral sweep
-    // alone would happily clear a ledge.
+    // Measure both shoulders continuously against INS_VEHICLE_MIN_SHOULDER_FRAC
+    // so InsSteerPickShoulder's fractional comparison works as designed.
     float fracs[2];
     for (int s = 0; s < 2; s++)
     {
@@ -2272,9 +2270,9 @@ bool CInsBot::SteerAroundVehicle(float moveYaw, float viewYaw,
         ray.Init(from, from + d2 * INS_VEHICLE_PROBE_DIST,
                  Vector(-16.0f, -16.0f, 0.0f), Vector(16.0f, 16.0f, 72.0f));
         enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &t2);
-        bool clear = !t2.startsolid && !t2.allsolid && t2.fraction >= 1.0f;
+        bool clear = !t2.startsolid && !t2.allsolid
+                  && t2.fraction >= INS_VEHICLE_MIN_SHOULDER_FRAC;
 
-        // Floor check, same contract as SideStepOpen's second trace.
         if (clear)
         {
             Vector probe = pos + d2 * 48.0f;
@@ -2284,10 +2282,9 @@ bool CInsBot::SteerAroundVehicle(float moveYaw, float viewYaw,
             enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &tFloor);
             clear = !tFloor.startsolid && !tFloor.allsolid && tFloor.fraction < 1.0f;
         }
-        fracs[s] = clear ? 1.0f : 0.0f;
+        fracs[s] = clear ? t2.fraction : 0.0f;
     }
 
-    // Which side of the waypoint line is the hit on? Positive = left.
     float hitLateral = InsSteerLateralOffset(pos.x, pos.y, moveYaw,
                                              tr.endpos.x, tr.endpos.y);
 
@@ -2296,9 +2293,6 @@ bool CInsBot::SteerAroundVehicle(float moveYaw, float viewYaw,
                               INS_VEHICLE_MIN_SHOULDER_FRAC, hitLateral,
                               chosenYaw))
     {
-        // Neither shoulder is walkable. Do NOT deflect and do NOT stop: keep
-        // the normal forward motion and let stuck recovery handle it. The
-        // truck may be moving away.
         if (insbot_debug.GetBool())
         {
             edict_t *hitEdict = EdictFromTraceEnt(tr.m_pEnt);
@@ -2308,18 +2302,17 @@ bool CInsBot::SteerAroundVehicle(float moveYaw, float viewYaw,
                    hitEdict ? engine->IndexOfEdict(hitEdict) : 0,
                    tr.fraction);
         }
-        m_steerBaseTime = now;
-        m_steerLastYaw  = m_headingYaw;
+        m_vehicleBaseTime = now;
+        m_vehicleLastYaw  = moveYaw;
         return false;
     }
 
-    m_headingYaw          = chosenYaw;
     m_vehicleDeflect      = true;
     m_vehicleDeflectYaw   = chosenYaw;
     m_vehicleDeflectUntil = now + INS_VEHICLE_HOLD_SECONDS;
-    m_steerBaseYaw        = baseYaw;
-    m_steerBaseTime       = now;
-    m_steerLastYaw        = chosenYaw;
+    m_vehicleBaseYaw      = baseYaw;
+    m_vehicleBaseTime     = now;
+    m_vehicleLastYaw      = chosenYaw;
 
     // Stale corridor recovery state: returning early means the follower never
     // runs, so these keep whatever values they had before the truck arrived.
@@ -2878,6 +2871,7 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
             float maxOff = m_portalHalfSpan - 18.0f;
             if (off > maxOff) off = maxOff;
 
+            bool justPickedPass = false;
             if (m_passSide == 0.0f || now >= m_passUntil)
             {
                 float sidePref = (mySlot & 1) ? 1.0f : -1.0f;
@@ -2903,24 +2897,28 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
                             break;
                         }
                     }
-                    if (!occupied) m_passSide = options[pi];
+                    if (!occupied) { m_passSide = options[pi]; justPickedPass = true; }
                 }
                 if (m_passSide != 0.0f) m_passUntil = now + 0.75f;
             }
             if (m_passSide != 0.0f)
             {
-                Vector probe = pos + laneSide * (m_passSide * off);
-                bool stillOpen = SideStepOpen(probe);
-                for (int i = 0; i < 64 && stillOpen; i++)
+                bool stillOpen = true;
+                if (!justPickedPass)
                 {
-                    CInsBot *other = &g_Bots.m_bots[i];
-                    if (!other->m_inUse || other == this || !other->m_info || other->m_info->IsDead())
-                        continue;
-                    if (other->m_info->GetTeamIndex() != myTeam) continue;
-                    Vector p = other->m_info->GetAbsOrigin();
-                    if (fabsf(p.z - probe.z) > 72.0f) continue;
-                    float rx = p.x - probe.x, ry = p.y - probe.y;
-                    if (rx * rx + ry * ry < 56.0f * 56.0f) stillOpen = false;
+                    Vector probe = pos + laneSide * (m_passSide * off);
+                    stillOpen = SideStepOpen(probe);
+                    for (int i = 0; i < 64 && stillOpen; i++)
+                    {
+                        CInsBot *other = &g_Bots.m_bots[i];
+                        if (!other->m_inUse || other == this || !other->m_info || other->m_info->IsDead())
+                            continue;
+                        if (other->m_info->GetTeamIndex() != myTeam) continue;
+                        Vector p = other->m_info->GetAbsOrigin();
+                        if (fabsf(p.z - probe.z) > 72.0f) continue;
+                        float rx = p.x - probe.x, ry = p.y - probe.y;
+                        if (rx * rx + ry * ry < 56.0f * 56.0f) stillOpen = false;
+                    }
                 }
                 if (stillOpen)
                 {

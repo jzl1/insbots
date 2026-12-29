@@ -128,61 +128,129 @@ bool CInsBot::FindSafeTeleportSpot(int fromArea, int destArea,
     if (minX > maxX) minX = maxX = da->center.x;
     if (minY > maxY) minY = maxY = da->center.y;
 
+    if (!enginetrace || !engine || !playerinfomanager || !gpGlobals) return false;
+
+    // Collect living player origins once and build one steer obstacle filter
+    // instead of repeating both inside SafeStandSpot() across all candidates.
+    Vector livePlayers[65];
+    int liveCount = 0;
+    if (g_FramePlayerTick == gpGlobals->tickcount)
+    {
+        for (int i = 1; i <= g_FramePlayerMax && liveCount < 65; i++)
+        {
+            const FramePlayerSnap &sp = g_FramePlayers[i];
+            if (!sp.alive || sp.edict == m_edict) continue;
+            livePlayers[liveCount++] = sp.origin;
+        }
+    }
+    else
+    {
+        for (int i = 1; i <= gpGlobals->maxClients && liveCount < 65; i++)
+        {
+            edict_t *e = engine->PEntityOfEntIndex(i);
+            if (!e || e == m_edict || e->IsFree()) continue;
+            IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(e);
+            if (!pi || !pi->IsConnected() || pi->IsObserver() || pi->IsDead()) continue;
+            livePlayers[liveCount++] = pi->GetAbsOrigin();
+        }
+    }
+
+    CTraceFilterSteerObstacles filter(const_cast<CInsBot *>(this));
+    const Vector mins(-16.0f, -16.0f, 0.0f);
+    const Vector maxs( 16.0f,  16.0f, 72.0f);
+
     bool tightArea = (da->hi.x - da->lo.x) < 110.0f
                   || (da->hi.y - da->lo.y) < 110.0f;
     static const float clearanceTiers[] = { 56.0f, 40.0f, 34.0f };
     int tierCount = tightArea ? 3 : 1;
-    for (int tier = 0; tier < tierCount; tier++)
-    {
-        for (int pass = 0; pass < 2; pass++)
-        {
-            Vector origin = pass == 0 ? base : da->center;
-            for (int n = 0; n < candidateCount; n++)
-            {
-                int c = (start + n) % candidateCount;
-                Vector tryDest = origin;
-                tryDest.x += fx * forwardOffset[c] + sx * sideOffset[c];
-                tryDest.y += fy * forwardOffset[c] + sy * sideOffset[c];
-                if (tryDest.x < minX) tryDest.x = minX;
-                if (tryDest.x > maxX) tryDest.x = maxX;
-                if (tryDest.y < minY) tryDest.y = minY;
-                if (tryDest.y > maxY) tryDest.y = maxY;
-                tryDest.z = g_NavMesh.TraceFloorZ(destArea, tryDest.x,
-                                                  tryDest.y, pos.z) + 8.0f;
 
-                float dx = tryDest.x - pos.x, dy = tryDest.y - pos.y;
-                float dz = tryDest.z - pos.z;
-                if (dx * dx + dy * dy + dz * dz > 600.0f * 600.0f) continue;
-                if (!SafeStandSpot(tryDest, clearanceTiers[tier])) continue;
-                dest = tryDest;
-                return true;
+    // Evaluate each unique (x, y) geometry once and remember the best candidate
+    // for relaxed tiers so we never re-run TraceFloorZ + hull trace 3x.
+    Vector uniqueXY[64];
+    int uniqueCount = 0;
+    Vector fallbackDest[3];
+    bool haveFallback[3] = { false, false, false };
+
+    auto evalPoint = [&](float tx, float ty) -> bool
+    {
+        for (int u = 0; u < uniqueCount; u++)
+        {
+            if (fabsf(uniqueXY[u].x - tx) < 1.0f && fabsf(uniqueXY[u].y - ty) < 1.0f)
+                return false;
+        }
+        if (uniqueCount < 64) uniqueXY[uniqueCount++] = Vector(tx, ty, 0.0f);
+
+        Vector tryDest(tx, ty, g_NavMesh.TraceFloorZ(destArea, tx, ty, pos.z) + 8.0f);
+        float dx = tryDest.x - pos.x, dy = tryDest.y - pos.y, dz = tryDest.z - pos.z;
+        if (dx * dx + dy * dy + dz * dz > 600.0f * 600.0f) return false;
+
+        // Find the tightest player separation tier this spot satisfies before
+        // paying for the hull trace.
+        int bestTier = -1;
+        for (int t = 0; t < tierCount; t++)
+        {
+            if (t > 0 && haveFallback[t]) continue;
+            float sepSq = clearanceTiers[t] * clearanceTiers[t];
+            bool clear = true;
+            for (int p = 0; p < liveCount; p++)
+            {
+                if (fabsf(livePlayers[p].z - tryDest.z) >= 72.0f) continue;
+                float px = livePlayers[p].x - tryDest.x;
+                float py = livePlayers[p].y - tryDest.y;
+                if (px * px + py * py < sepSq) { clear = false; break; }
             }
+            if (clear) { bestTier = t; break; }
+        }
+        if (bestTier < 0) return false;
+
+        Ray_t ray; trace_t tr;
+        ray.Init(tryDest, tryDest, mins, maxs);
+        enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &tr);
+        if (tr.startsolid || tr.allsolid) return false;
+
+        if (bestTier == 0)
+        {
+            dest = tryDest;
+            return true;
+        }
+        fallbackDest[bestTier] = tryDest;
+        haveFallback[bestTier] = true;
+        return false;
+    };
+
+    for (int pass = 0; pass < 2; pass++)
+    {
+        Vector origin = pass == 0 ? base : da->center;
+        for (int n = 0; n < candidateCount; n++)
+        {
+            int c = (start + n) % candidateCount;
+            float tx = origin.x + fx * forwardOffset[c] + sx * sideOffset[c];
+            float ty = origin.y + fy * forwardOffset[c] + sy * sideOffset[c];
+            if (tx < minX) tx = minX;
+            if (tx > maxX) tx = maxX;
+            if (ty < minY) ty = minY;
+            if (ty > maxY) ty = maxY;
+            if (evalPoint(tx, ty)) return true;
         }
     }
+    for (int t = 1; t < tierCount; t++)
+        if (haveFallback[t]) { dest = fallbackDest[t]; return true; }
 
-    // Add a deterministic 5x5 grid inside the destination area in addition to
-    // the portal-relative candidates above. It gives narrow or malformed
-    // landing areas a complete set of hull-safe samples.
-    for (int tier = 0; tier < tierCount; tier++)
+    int gxSteps = (maxX - minX > 1.0f) ? 5 : 1;
+    int gySteps = (maxY - minY > 1.0f) ? 5 : 1;
+    for (int gy = 0; gy < gySteps; gy++)
     {
-        for (int gy = 0; gy < 5; gy++)
+        float fyFrac = (gySteps > 1) ? (gy / 4.0f) : 0.0f;
+        float ty = minY + (maxY - minY) * fyFrac;
+        for (int gx = 0; gx < gxSteps; gx++)
         {
-            for (int gx = 0; gx < 5; gx++)
-            {
-                float tx = minX + (maxX - minX) * (gx / 4.0f);
-                float ty = minY + (maxY - minY) * (gy / 4.0f);
-                Vector tryDest(tx, ty, 0.0f);
-                tryDest.z = g_NavMesh.TraceFloorZ(destArea, tx, ty, pos.z)
-                          + 8.0f;
-                float dx = tryDest.x - pos.x, dy = tryDest.y - pos.y;
-                float dz = tryDest.z - pos.z;
-                if (dx * dx + dy * dy + dz * dz > 600.0f * 600.0f) continue;
-                if (!SafeStandSpot(tryDest, clearanceTiers[tier])) continue;
-                dest = tryDest;
-                return true;
-            }
+            float fxFrac = (gxSteps > 1) ? (gx / 4.0f) : 0.0f;
+            float tx = minX + (maxX - minX) * fxFrac;
+            if (evalPoint(tx, ty)) return true;
         }
     }
+    for (int t = 1; t < tierCount; t++)
+        if (haveFallback[t]) { dest = fallbackDest[t]; return true; }
     return false;
 }
 
@@ -365,17 +433,19 @@ bool CInsBot::WorldClear(const Vector &a, const Vector &b) const
     return t.fraction >= 1.0f;
 }
 
-bool CInsBot::CanShootMarker(const Vector &marker) const
+bool CInsBot::CanShootFromTo(const Vector &fromEye, const Vector &target) const
 {
-    // Trace from the firing eye to the marker. Same mask as CanShootNow so
-    // smoke (non-solid particle) and glass (CONTENTS_WINDOW stripped) pass;
-    // brushes/doors/props block.
     Ray_t ray;
-    ray.Init(FireEyePos(false), marker);
+    ray.Init(fromEye, target);
     CTraceFilterSkipSelf filter(EdictHandleEntity(m_edict));
     trace_t tr;
     enginetrace->TraceRay(ray, MASK_SHOT & ~(CONTENTS_HITBOX | CONTENTS_WINDOW), &filter, &tr);
     return tr.fraction >= 0.985f;
+}
+
+bool CInsBot::CanShootMarker(const Vector &marker) const
+{
+    return CanShootFromTo(FireEyePos(false), marker);
 }
 
 // Is 'probe' a safe sidestep landing spot? Requires a clear horizontal path at
@@ -422,11 +492,7 @@ bool CInsBot::ClearBehind(float moveYaw, float minGap) const
     Vector fwdDir(cosf(yr), sinf(yr), 0);
     Vector sideDir(-sinf(yr), cosf(yr), 0);
 
-    // Vehicle-aware check FIRST. WorldClear is deliberately world-only (its
-    // other caller, FindCoverSpot, wants a truck in the line to read as "not
-    // exposed"), so the vehicle test belongs here instead of inside it.
-    // Without this, a back-out could report "clear" with the truck directly
-    // behind and reverse straight into it.
+    if (g_Turrets.VehicleCount() > 0)
     {
         CTraceFilterSteerObstacles vf( const_cast<CInsBot *>( this ) );
         Ray_t vray; trace_t vtr;
@@ -565,11 +631,12 @@ bool CInsBot::FindCover(const Vector &threat, Vector &out) const
             for (int i = 0; i < nc; i++)
             {
                 const NavAreaData *c = g_NavMesh.Area(cand[i]); if (!c) continue;
+                float d = xyd(c->center, pos);
+                if (d >= bestD) continue;                            // already worse than best
+                if (xyd(c->center, threat) < myT - 48.0f) continue;  // don't advance toward the enemy
                 Vector eye = c->center; eye.z += 58.0f;
                 if (WorldClear(eye, threatEye)) continue;            // still exposed -> not cover
-                if (xyd(c->center, threat) < myT - 48.0f) continue;  // don't advance toward the enemy
-                float d = xyd(c->center, pos);
-                if (d < bestD) { bestD = d; best = cand[i]; }
+                bestD = d; best = cand[i];
             }
             if (best >= 0) { out = g_NavMesh.Area(best)->center; return true; }
         }

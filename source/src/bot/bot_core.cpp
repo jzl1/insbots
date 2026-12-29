@@ -25,13 +25,14 @@
 #include "sniper_overwatch.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
+extern IVEngineServer       *engine;
 extern IBotManager          *botmanager;
 extern IPlayerInfoManager   *playerinfomanager;
 extern CGlobalVars          *gpGlobals;
 extern CfgVar                insbot_join_interval;
 extern CfgVar                insbot_crouch_eye_height;
 
-CInsBot::CInsBot()
+void CInsBot::ResetDefaults()
 {
     memset(this, 0, sizeof(*this));
     m_primaryWeaponName[0] = 0;
@@ -43,12 +44,19 @@ CInsBot::CInsBot()
     m_customizationWeapon = -1;
     m_lastCustomizationRoleId = -1;
     m_lastCustomizationWeapon = -1;
+    m_requestedTeamArg = -1;
+    m_requestedRoleId = -1;
+    m_resolvedRoleId = -1;
+    m_objGoal = -1;
+    m_avoidObj = -1;
+    m_goalArea = -1;
     m_m203State = 0;
     m_nextM203 = 0.0f;
     m_m203Timer = 0.0f;
     m_m203Pulse = false;
     m_areaCache = -1;
     m_areaCacheTime = -1.0f;
+    m_areaCacheValid = false;
     m_routeRemaining = 3.4e38f;
     m_captureObj = -1;
     m_captureTeam = 0;
@@ -57,10 +65,21 @@ CInsBot::CInsBot()
     m_ladderFromArea = m_ladderToArea = -1;
     m_sniperArea = -1;
     m_sniperObj = -1;
+    m_ownedCoverIdx = -1;
+    m_steerBaseTime = -1000.0f;
+    m_vehicleBaseTime = -1000.0f;
+    m_crowdGraceCacheCursor = -1;
+    m_activeEdgeCursor = -1;
+}
+
+CInsBot::CInsBot()
+{
+    ResetDefaults();
 }
 
 bool CInsBot::IsSniper() const
 {
+    if (m_wepIsSniper) return true;
     if (m_wp)
     {
         const WeaponProfile *wp = (const WeaponProfile *)m_wp;
@@ -72,6 +91,7 @@ bool CInsBot::IsSniper() const
 
 bool CInsBot::HasSniperLoadout() const
 {
+    if (m_hasSniperLoadoutValid) return m_hasSniperLoadoutCache;
     const char *primary = m_primaryWeaponName[0] ? m_primaryWeaponName : m_wpName;
     if (!primary || !primary[0]) return false;
     const WeaponProfile *wp = WeaponFind(primary);
@@ -148,12 +168,13 @@ int CInsBot::CurrentArea(const Vector &pos) const
     float dx = pos.x - m_areaCachePos.x;
     float dy = pos.y - m_areaCachePos.y;
     float dz = pos.z - m_areaCachePos.z;
-    if (m_areaCache >= 0 && m_areaCacheTime == now
+    if (m_areaCacheValid && m_areaCacheTime == now
         && dx * dx + dy * dy + dz * dz <= 16.0f)
         return m_areaCache;
     m_areaCacheTime = now;
     m_areaCachePos = pos;
     m_areaCache = g_NavMesh.FindArea(pos);
+    m_areaCacheValid = true;
     return m_areaCache;
 }
 
@@ -192,18 +213,7 @@ bool CInsBot::Create(const char *nameOrNull, int teamSlot, int requestedTeamArg,
     edict_t *e = botmanager->CreateBot(name);
     if (!e) return false;
 
-    memset(this, 0, sizeof(*this));
-    m_primaryWeaponName[0] = 0;
-    m_reloadingClass = -1;
-    m_sidearmTemporary = false;
-    m_sniperHoldUntil = 0.0f;
-    m_dropHoldExpired = false;
-    m_avoidObj = -1;
-    m_sniperArea = -1;
-    m_sniperObj = -1;
-    m_areaCache = -1;
-    m_areaCacheTime = -1.0f;
-    m_routeRemaining = 3.4e38f;
+    ResetDefaults();
     m_edict = e;
     m_ctrl  = botmanager->GetBotController(e);
     m_info  = playerinfomanager->GetPlayerInfo(e);
@@ -215,96 +225,62 @@ bool CInsBot::Create(const char *nameOrNull, int teamSlot, int requestedTeamArg,
     _snprintf(m_name, sizeof(m_name), "%s", name);
     m_state = BOT_JOINING;
     m_ordinal = (int)(this - g_Bots.m_bots);
+    if (engine)
+    {
+        int ei = engine->IndexOfEdict(e);
+        if (ei >= 1 && ei <= 64) g_Bots.m_edictToBot[ei] = (short)m_ordinal;
+    }
     // A newly created client gets its full setup on the next frame. Waiting a
     // whole join interval can miss the short setup opportunity after a round
     // has already started. Quota batches are still held by g_HoldQuotaJoins.
     m_nextJoinCmdTime = (requestedTeamArg >= 0)
                       ? Now() : Now() + insbot_join_interval.GetFloat();
-    m_joinCmdIndex = 0;
-    m_classSetupSent = false;
-    m_nextReinforcePulse = 0.0f;
-    m_enemyIndex = 0;
-    m_enemyLastAimPos = Vector(0, 0, 0);
-    m_hasEnemyLastAimPos = false;
-    m_vehicleEnemyIndex = 0;
-    m_nextVehicleScan = 0.0f;
-    m_vehicleSeenTime = 0.0f;
-    m_vehicleLastSeen = 0.0f;
-    m_vehicleLastPos = Vector(0, 0, 0);
-    m_goalArea = -1;
     m_headingYaw = frand(-180.0f, 180.0f);
     m_spawnTime = Now();
     static int s_seed = 0; m_pathSeed = ++s_seed;   // unique per bot: route diversity
-    m_captureCommit = false;
-    m_captureObj = -1;
-    m_captureTeam = 0;
-    m_haveAdvanceTarget = false; m_advanceTargetRefresh = 0.0f;
-    m_ladderClimbIdx = -1;
-    m_ladderFromArea = m_ladderToArea = -1;
     return (m_ctrl && m_info);
 }
 
 void CInsBot::Adopt(edict_t *e, int teamSlot)
 {
     IPlayerInfo *pi = playerinfomanager->GetPlayerInfo(e);
-    memset(this, 0, sizeof(*this));
+    ResetDefaults();
     InsBots_ResetPortalTransitSlot((int)(this - g_Bots.m_bots));
-    m_primaryWeaponName[0] = 0;
-    m_reloadingClass = -1;
-    m_sidearmTemporary = false;
-    m_sniperHoldUntil = 0.0f;
-    m_dropHoldExpired = false;
-    m_avoidObj = -1;
-    m_sniperArea = -1;
-    m_sniperObj = -1;
-    m_areaCache = -1;
-    m_areaCacheTime = -1.0f;
-    m_routeRemaining = 3.4e38f;
     m_edict = e;
     m_ctrl  = botmanager->GetBotController(e);
     m_info  = pi;
     m_inUse = true;
     m_teamSlot = teamSlot;
-    m_requestedTeamArg = -1;
-    m_requestedRoleId = -1;
-    m_resolvedRoleId = -1;
     _snprintf(m_name, sizeof(m_name), "%s", pi ? pi->GetName() : "[BOT]");
     m_name[sizeof(m_name) - 1] = 0;
     m_state = BOT_JOINING;
     m_ordinal = (int)(this - g_Bots.m_bots);
+    if (engine && e)
+    {
+        int ei = engine->IndexOfEdict(e);
+        if (ei >= 1 && ei <= 64) g_Bots.m_edictToBot[ei] = (short)m_ordinal;
+    }
     m_nextJoinCmdTime = Now() + insbot_join_interval.GetFloat();
-    m_classSetupSent = false;
-    m_nextReinforcePulse = 0.0f;
     m_headingYaw = frand(-180.0f, 180.0f);
-    // A steering episode must not survive into a new life. Adopt() memsets
-    // the object, so these are belt-and-braces: the sentinel matters because
-    // 0.0f is a real timestamp.
-    m_steerBaseYaw  = 0.0f;
-    m_steerBaseTime = -1000.0f;
-    m_steerLastYaw  = 0.0f;
-    m_vehicleDeflect      = false;
-    m_vehicleDeflectUntil = 0.0f;
-    m_vehicleDeflectYaw   = 0.0f;
-    m_vehicleLastProbe    = 0.0f;
-    m_goalArea = -1;
     m_spawnTime = Now();
     static int s_seed = 5000; m_pathSeed = ++s_seed;
-    m_captureCommit = false;
-    m_captureObj = -1;
-    m_captureTeam = 0;
-    m_haveAdvanceTarget = false; m_advanceTargetRefresh = 0.0f;
-    m_ladderClimbIdx = -1;
-    m_ladderFromArea = m_ladderToArea = -1;
 }
 
 void CInsBot::OnRemoved()
 {
-    InsBots_ResetPortalTransitSlot((int)(this - g_Bots.m_bots));
+    int mySlot = (int)(this - g_Bots.m_bots);
+    if (engine && m_edict)
+    {
+        int ei = engine->IndexOfEdict(m_edict);
+        if (ei >= 1 && ei <= 64 && g_Bots.m_edictToBot[ei] == (short)mySlot)
+            g_Bots.m_edictToBot[ei] = -1;
+    }
+    InsBots_ResetPortalTransitSlot(mySlot);
     ResetLadderTraversal(true);
     ResetBodyNoCollideRecovery();
     EndSpawnNoCollide(true);
     EndCrowdTransitGrace();
-    g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
+    g_Bots.ReleaseCoverOwnership(mySlot);
     m_inUse = false;
     m_edict = 0; m_ctrl = 0; m_info = 0;
     m_captureCommit = false;

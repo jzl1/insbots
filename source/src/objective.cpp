@@ -41,14 +41,22 @@ extern CfgVar insbot_goal_classnames; // comma-separated objective class list
 // Is this entity class one of the configured objective classes? The CfgVar is
 // a comma-separated list (default ins_objective,obj_t1,obj_t2). Tokens are
 // trimmed and compared case-insensitively without heap allocation.
-static bool IsConfiguredObjectiveClass(const char *classname)
+static char s_goalClassRaw[256] = "";
+static char s_goalClassTok[16][64];
+static int  s_goalClassCount = 0;
+
+static void RefreshGoalClassTokens()
 {
-    if (!classname || !classname[0]) return false;
     const char *list = insbot_goal_classnames.GetString();
-    if (!list || !list[0]) return false;
-    size_t cnLen = strlen(classname);
-    const char *p = list;
-    while (*p)
+    if (!list) list = "";
+    if (strcmp(s_goalClassRaw, list) == 0) return;
+
+    strncpy(s_goalClassRaw, list, sizeof(s_goalClassRaw) - 1);
+    s_goalClassRaw[sizeof(s_goalClassRaw) - 1] = 0;
+    s_goalClassCount = 0;
+
+    const char *p = s_goalClassRaw;
+    while (*p && s_goalClassCount < 16)
     {
         while (*p == ' ' || *p == '	' || *p == ',') p++;
         if (!*p) break;
@@ -57,10 +65,24 @@ static bool IsConfiguredObjectiveClass(const char *classname)
         const char *end = p;
         while (end > start && (end[-1] == ' ' || end[-1] == '	')) end--;
         size_t len = (size_t)(end - start);
-        if (len > 0 && len == cnLen && _strnicmp(classname, start, len) == 0)
-            return true;
+        if (len > 0)
+        {
+            if (len >= sizeof(s_goalClassTok[0])) len = sizeof(s_goalClassTok[0]) - 1;
+            memcpy(s_goalClassTok[s_goalClassCount], start, len);
+            s_goalClassTok[s_goalClassCount][len] = 0;
+            s_goalClassCount++;
+        }
         if (*p == ',') p++;
     }
+}
+
+static bool IsConfiguredObjectiveClass(const char *classname)
+{
+    if (!classname || !classname[0]) return false;
+    RefreshGoalClassTokens();
+    for (int i = 0; i < s_goalClassCount; i++)
+        if (_stricmp(classname, s_goalClassTok[i]) == 0)
+            return true;
     return false;
 }
 static CBaseEntity *ObjEntity(int edictIndex)
@@ -148,6 +170,17 @@ void CObjectives::Reset()
     m_letterCount = 0;
     m_gametype = 0;
     m_ordered = false;
+    m_liveStateValid = false;
+    m_hasHostileOrNeutral[0] = false;
+    m_hasHostileOrNeutral[1] = false;
+    m_hasHostileOrNeutral[2] = false;
+    m_nextLiveRefresh = 0.0f;
+    m_lastTeamOffset = -9999;
+    m_lastActiveOffset = -9999;
+    m_lastHiddenOffset = -9999;
+    m_lastTeamFlip = false;
+    m_navCachePtr = 0;
+    m_navCacheCount = -1;
     ResetHomes();
 }
 
@@ -195,6 +228,91 @@ void CObjectives::RefreshOrderIds()
     if (insbot_debug.GetBool())
         Msg("[insbots] order ids refreshed: %d/%d objectives in the active profile\n",
             resolved, m_count);
+    RefreshLiveState(true);
+}
+
+void CObjectives::RefreshLiveState(bool force)
+{
+    if (m_count <= 0)
+    {
+        m_liveStateValid = true;
+        m_hasHostileOrNeutral[0] = false;
+        m_hasHostileOrNeutral[1] = false;
+        m_hasHostileOrNeutral[2] = false;
+        return;
+    }
+
+    int to = insbot_team_offset.GetInt();
+    int ao = insbot_active_offset.GetInt();
+    int ho = insbot_hidden_offset.GetInt();
+    bool flip = insbot_team_flip.GetBool();
+    float now = gpGlobals ? gpGlobals->curtime : 0.0f;
+
+    bool cfgChanged = (to != m_lastTeamOffset || ao != m_lastActiveOffset
+                    || ho != m_lastHiddenOffset || flip != m_lastTeamFlip);
+    if (!force && m_liveStateValid && !cfgChanged
+        && now >= 0.0f && now < m_nextLiveRefresh && (m_nextLiveRefresh - now) <= 1.0f)
+    {
+        return;
+    }
+
+    m_lastTeamOffset = to;
+    m_lastActiveOffset = ao;
+    m_lastHiddenOffset = ho;
+    m_lastTeamFlip = flip;
+    m_nextLiveRefresh = now + 0.10f;
+    m_hasHostileOrNeutral[0] = false;
+    m_hasHostileOrNeutral[1] = false;
+    m_hasHostileOrNeutral[2] = false;
+
+    for (int i = 0; i < m_count; i++)
+    {
+        ObjPoint &op = m_objs[i];
+        CBaseEntity *ent = ObjEntity(op.edictIndex);
+
+        int owner = -1;
+        int hidden = -1;
+        bool spawnZone = op.isSpawn;
+
+        if (ent)
+        {
+            int v;
+            if (TryReadEntityInt(ent, to, v))
+            {
+                if (v != 1 && v != 2) owner = 0;
+                else owner = flip ? (3 - v) : v;
+            }
+            unsigned char hb;
+            if (TryReadEntityByte(ent, ho, hb))
+                hidden = hb ? 1 : 0;
+
+#ifdef _LINUX
+            int parent = 0, orderId = -1;
+            if (TryReadEntityInt(ent, INS_LINUX_OBJECTIVE_PARENT, parent)
+                && TryReadEntityInt(ent, INS_LINUX_OBJECTIVE_ORDER_ID, orderId))
+            {
+                if (parent == 0 || orderId == -1) spawnZone = true;
+                else spawnZone = (hidden > 0);
+            }
+#else
+            int av;
+            if (TryReadEntityInt(ent, ao, av))
+                spawnZone = (av == 0);
+#endif
+        }
+
+        op.cachedOwner = owner;
+        op.cachedHidden = hidden;
+        op.cachedSpawnZone = spawnZone;
+
+        if (!spawnZone && owner >= 0)
+        {
+            if (owner == 0 || owner == 2) m_hasHostileOrNeutral[1] = true;
+            if (owner == 0 || owner == 1) m_hasHostileOrNeutral[2] = true;
+        }
+    }
+
+    m_liveStateValid = true;
 }
 
 // Read the map's default gametype from its .imc2. This reuses the exact
@@ -357,70 +475,81 @@ void CObjectives::LoadLetters(const char *gamedir, const char *mapname)
 void CObjectives::ScanEntities()
 {
     m_count = 0;
+    m_liveStateValid = false;
+    m_navCachePtr = 0;
+    m_navCacheCount = -1;
     int maxEnt = gpGlobals ? gpGlobals->maxEntities : 2048;
 
-    // pass 1: find the objective brush entities
-    for (int i = 0; i < maxEnt && m_count < INSOBJ_MAX; i++)
-    {
-        edict_t *e = engine->PEntityOfEntIndex(i);
-        if (!e || e->IsFree()) continue;
-        const char *cn = e->GetClassName();
-        if (!cn || !IsConfiguredObjectiveClass(cn)) continue;
-
-        IServerUnknown *unk = e->GetUnknown();
-        ICollideable *col = unk ? unk->GetCollideable() : 0;
-        if (!col) continue;
-
-        Vector mn, mx;
-        col->WorldSpaceSurroundingBounds(&mn, &mx);
-        Vector c((mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f);
-
-        float dx = (mx.x - mn.x) * 0.5f, dy = (mx.y - mn.y) * 0.5f;
-        float rad = sqrtf(dx * dx + dy * dy);
-        if (rad < 80.0f) rad = 80.0f;
-        if (rad > 500.0f) rad = 500.0f;
-
-        m_objs[m_count].center = c;
-        m_objs[m_count].radius = rad;
-        m_objs[m_count].minX = mn.x;
-        m_objs[m_count].maxX = mx.x;
-        m_objs[m_count].minY = mn.y;
-        m_objs[m_count].maxY = mx.y;
-        m_objs[m_count].minZ = mn.z;
-        m_objs[m_count].maxZ = mx.z;
-        m_objs[m_count].edictIndex = i;
-        m_objs[m_count].isSpawn = false;
-        m_objs[m_count].isEnclosed = false;
-        m_objs[m_count].phonetic = LetterFor(c);
-        m_objs[m_count].orderId = -1;   // resolved by RefreshOrderIds()
-        m_count++;
-    }
-
-    // pass 2: mark objectives that are SPAWN ZONES by proximity to player spawn
-    // points (ins_spawnpoint). This is reliable and mode-independent: spawn zones
-    // have a cluster of spawns on them, the capturable middle objectives don't.
-    int spawnCount[INSOBJ_MAX];
-    for (int k = 0; k < m_count; k++) spawnCount[k] = 0;
-
+    // Single pass over edicts: collect objective brushes and player spawn points
+    // together so we do not scan all maxEntities twice.
+    Vector spawnPts[256];
+    int nSpawns = 0;
     for (int i = 0; i < maxEnt; i++)
     {
         edict_t *e = engine->PEntityOfEntIndex(i);
         if (!e || e->IsFree()) continue;
         const char *cn = e->GetClassName();
-        if (!cn || strcmp(cn, "ins_spawnpoint") != 0) continue;
+        if (!cn) continue;
 
-        IServerUnknown *unk = e->GetUnknown();
-        ICollideable *col = unk ? unk->GetCollideable() : 0;
-        if (!col) continue;
-        Vector sp = col->GetCollisionOrigin();
+        if (m_count < INSOBJ_MAX && IsConfiguredObjectiveClass(cn))
+        {
+            IServerUnknown *unk = e->GetUnknown();
+            ICollideable *col = unk ? unk->GetCollideable() : 0;
+            if (!col) continue;
 
+            Vector mn, mx;
+            col->WorldSpaceSurroundingBounds(&mn, &mx);
+            Vector c((mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f);
+
+            float dx = (mx.x - mn.x) * 0.5f, dy = (mx.y - mn.y) * 0.5f;
+            float rad = sqrtf(dx * dx + dy * dy);
+            if (rad < 80.0f) rad = 80.0f;
+            if (rad > 500.0f) rad = 500.0f;
+
+            m_objs[m_count].center = c;
+            m_objs[m_count].radius = rad;
+            m_objs[m_count].minX = mn.x;
+            m_objs[m_count].maxX = mx.x;
+            m_objs[m_count].minY = mn.y;
+            m_objs[m_count].maxY = mx.y;
+            m_objs[m_count].minZ = mn.z;
+            m_objs[m_count].maxZ = mx.z;
+            m_objs[m_count].edictIndex = i;
+            m_objs[m_count].isSpawn = false;
+            m_objs[m_count].isEnclosed = false;
+            m_objs[m_count].phonetic = LetterFor(c);
+            m_objs[m_count].orderId = -1;
+            m_objs[m_count].cachedOwner = -1;
+            m_objs[m_count].cachedHidden = -1;
+            m_objs[m_count].cachedSpawnZone = false;
+            m_objs[m_count].cachedNavArea = -2;
+            m_count++;
+        }
+        else if (nSpawns < 256 && strcmp(cn, "ins_spawnpoint") == 0)
+        {
+            IServerUnknown *unk = e->GetUnknown();
+            ICollideable *col = unk ? unk->GetCollideable() : 0;
+            if (!col) continue;
+            spawnPts[nSpawns++] = col->GetCollisionOrigin();
+        }
+    }
+
+    if (m_count == 0)
+    {
+        m_scanned = true;
+        RefreshLiveState(true);
+        return;
+    }
+
+    // Mark objectives that are SPAWN ZONES by proximity to player spawn points.
+    int spawnCount[INSOBJ_MAX];
+    for (int k = 0; k < m_count; k++) spawnCount[k] = 0;
+    for (int s = 0; s < nSpawns; s++)
+    {
+        const Vector &sp = spawnPts[s];
         for (int k = 0; k < m_count; k++)
         {
             Vector d = m_objs[k].center - sp;
-            // Vertical separation: a spawn only counts for this objective when
-            // it is inside the brush Z interval or within 128 units of the
-            // nearer bound, so a stacked floor with overlapping XY cannot mark
-            // an objective on another level as a spawn zone.
             float dz = 0.0f;
             if (sp.z < m_objs[k].minZ) dz = m_objs[k].minZ - sp.z;
             else if (sp.z > m_objs[k].maxZ) dz = sp.z - m_objs[k].maxZ;
@@ -456,6 +585,7 @@ void CObjectives::ScanEntities()
     }
 
     m_scanned = true;
+    RefreshLiveState(true);
 }
 
 void CObjectives::NoteSpawn(int team, const Vector &pos)
@@ -490,31 +620,22 @@ float CObjectives::AxisT(const Vector &p) const
 int CObjectives::GetOwnerTeam(int objIdx) const
 {
     if (objIdx < 0 || objIdx >= m_count) return -1;
-    CBaseEntity *ent = ObjEntity(m_objs[objIdx].edictIndex);
-    if (!ent) return -1;
-
-    // Linux uses the verified m_iCapturedTeam at 0x360. Windows retains its
-    // existing configurable field. team_flip remains an administrator option.
-    int to = insbot_team_offset.GetInt();
-    int v;
-    if (!TryReadEntityInt(ent, to, v)) return -1;      // unreadable, not neutral
-    if (v != 1 && v != 2) return 0;                 // neutral
-    return insbot_team_flip.GetBool() ? (3 - v) : v;
+    if (!m_liveStateValid)
+        const_cast<CObjectives *>(this)->RefreshLiveState(true);
+    return m_objs[objIdx].cachedOwner;
 }
 
 int CObjectives::GetHidden(int objIdx) const
 {
     if (objIdx < 0 || objIdx >= m_count) return -1;
-    CBaseEntity *ent = ObjEntity(m_objs[objIdx].edictIndex);
-    if (!ent) return -1;
-    int off = insbot_hidden_offset.GetInt();
-    unsigned char h;
-    if (!TryReadEntityByte(ent, off, h)) return -1;
-    return h ? 1 : 0;
+    if (!m_liveStateValid)
+        const_cast<CObjectives *>(this)->RefreshLiveState(true);
+    return m_objs[objIdx].cachedHidden;
 }
 
 void CObjectives::DebugDump() const
 {
+    const_cast<CObjectives *>(this)->RefreshLiveState(true);
     Msg("[insbots] === objective DECISION dump (%d objectives) ===\n", m_count);
     Msg("  homes: team1(%.0f %.0f %.0f) samples=%d | team2(%.0f %.0f %.0f) samples=%d%s\n",
         m_home[1].x, m_home[1].y, m_home[1].z, m_homeSamples[1],
@@ -566,12 +687,10 @@ void CObjectives::DebugDump() const
 
 bool CObjectives::HasHostileOrNeutral(int team) const
 {
-    for (int i = 0; i < m_count; i++)
-    {
-        if (!IsSpawnZone(i, team) && (Relation(i, team) == 0 || Relation(i, team) == -1))
-            return true;
-    }
-    return false;
+    if (team < 1 || team > 2) return false;
+    if (!m_liveStateValid)
+        const_cast<CObjectives *>(this)->RefreshLiveState(true);
+    return m_hasHostileOrNeutral[team];
 }
 
 int CObjectives::Relation(int objIdx, int team) const
@@ -585,38 +704,9 @@ int CObjectives::Relation(int objIdx, int team) const
 bool CObjectives::IsSpawnZone(int objIdx, int /*team*/) const
 {
     if (objIdx < 0 || objIdx >= m_count) return true;
-#ifdef _LINUX
-    // Linux CINSObjective::IsValid is exactly:
-    //   m_parent (0x344) != NULL && m_iOrderID (0x34c) != -1
-    // and IsCapturable additionally rejects m_bHidden. The old 0x3b4 read is
-    // inside m_OnCaptureTeam2's output object, not an active-objective field.
-    CBaseEntity *ent = ObjEntity(m_objs[objIdx].edictIndex);
-    if (ent)
-    {
-        int parent = 0, orderId = -1;
-        if (TryReadEntityInt(ent, INS_LINUX_OBJECTIVE_PARENT, parent)
-            && TryReadEntityInt(ent, INS_LINUX_OBJECTIVE_ORDER_ID, orderId))
-        {
-            if (parent == 0 || orderId == -1) return true;
-            int hidden = GetHidden(objIdx);
-            return hidden > 0;
-        }
-    }
-#else
-    // the game's "is a real objective" flag (0x3b4): 0 => spawn zone / non-
-    // objective marker. This reliably separates the real capturable objectives
-    // from spawn zones (confirmed against live objdebug data).
-    CBaseEntity *ent = ObjEntity(m_objs[objIdx].edictIndex);
-    if (ent)
-    {
-        int ao = insbot_active_offset.GetInt();
-        int av;
-        if (TryReadEntityInt(ent, ao, av))
-            return (av == 0);
-    }
-#endif
-    // fallback if unreadable: the spawn-point-proximity flag from scan time
-    return m_objs[objIdx].isSpawn;
+    if (!m_liveStateValid)
+        const_cast<CObjectives *>(this)->RefreshLiveState(true);
+    return m_objs[objIdx].cachedSpawnZone;
 }
 
 int CObjectives::PickGoal(int team, const Vector &botPos, int curGoal, float aggression, int spread, int avoid,
@@ -644,13 +734,13 @@ int CObjectives::PickGoal(int team, const Vector &botPos, int curGoal, float agg
     // bots camp whatever point happened to be nearest to them).
     // ------------------------------------------------------------------
     int frnd[INSOBJ_MAX], nf = 0;
-    int targ[INSOBJ_MAX], nt = 0;
+    int targ[INSOBJ_MAX], targRel[INSOBJ_MAX], nt = 0;
     for (int k = 0; k < ne; k++)
     {
         int i = elig[k];
         int rel = Relation(i, team);
         if (rel > 0) frnd[nf++] = i;
-        else if (rel == 0 || rel == -1) targ[nt++] = i;
+        else if (rel == 0 || rel == -1) { targ[nt] = i; targRel[nt] = rel; nt++; }
     }
 
     // ------------------------------------------------------------------
@@ -691,11 +781,23 @@ int CObjectives::PickGoal(int team, const Vector &botPos, int curGoal, float agg
     // basement, roof-only areas) is not picked over a longer but reachable
     // route. Falls back to straight-line distance when the mesh is unavailable
     // or an objective has no nav area.
-    Vector ref = (m_homeSamples[team] > 0) ? m_home[team] : botPos;
+    Vector ref = m_home[team];
     int atkTarget = -1; float bestKey = 3.4e38f;
     int startArea = g_NavMesh.IsLoaded() ? g_NavMesh.FindArea(ref) : -1;
     if (startArea < 0 && g_NavMesh.IsLoaded())
         startArea = g_NavMesh.FindNearestArea(ref);
+    if (startArea >= 0)
+    {
+        const void *navPtr = g_NavMesh.Area(0);
+        int navCount = g_NavMesh.Count();
+        if (navPtr != m_navCachePtr || navCount != m_navCacheCount)
+        {
+            m_navCachePtr = navPtr;
+            m_navCacheCount = navCount;
+            for (int m = 0; m < m_count; m++)
+                m_objs[m].cachedNavArea = -2;
+        }
+    }
     // Ordered maps already know the target; skip the A* cost comparison.
     for (int k = 0; orderedTarget < 0 && k < nt; k++)
     {
@@ -704,8 +806,13 @@ int CObjectives::PickGoal(int team, const Vector &botPos, int curGoal, float agg
         float dist = sqrtf(d.x * d.x + d.y * d.y);
         if (startArea >= 0)
         {
-            int goalArea = g_NavMesh.FindArea(m_objs[i].center);
-            if (goalArea < 0) goalArea = g_NavMesh.FindNearestArea(m_objs[i].center);
+            int goalArea = m_objs[i].cachedNavArea;
+            if (goalArea == -2)
+            {
+                goalArea = g_NavMesh.FindArea(m_objs[i].center);
+                if (goalArea < 0) goalArea = g_NavMesh.FindNearestArea(m_objs[i].center);
+                m_objs[i].cachedNavArea = goalArea;
+            }
             if (goalArea >= 0)
             {
                 float navCost = g_NavMesh.GetPathCost(startArea, goalArea, 0);
@@ -717,7 +824,7 @@ int CObjectives::PickGoal(int team, const Vector &botPos, int curGoal, float agg
                 dist = navCost;
             }
         }
-        float key = dist - (Relation(i, team) == 0 ? 500.0f : 0.0f);   // prefer neutral
+        float key = dist - (targRel[k] == 0 ? 500.0f : 0.0f);   // prefer neutral
         if (key < bestKey) { bestKey = key; atkTarget = i; }
     }
 

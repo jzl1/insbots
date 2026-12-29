@@ -139,7 +139,15 @@ static bool ValuesEquivalent(const char *a, const char *b)
 {
     if (!a) a = "";
     if (!b) b = "";
-    if (_stricmp(a, b) == 0) return true;
+    while (*a == ' ' || *a == '\t') a++;
+    while (*b == ' ' || *b == '\t') b++;
+    const char *ae = a + strlen(a);
+    while (ae > a && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
+    const char *be = b + strlen(b);
+    while (be > b && (be[-1] == ' ' || be[-1] == '\t')) be--;
+    size_t la = (size_t)(ae - a);
+    size_t lb = (size_t)(be - b);
+    if (la == lb && _strnicmp(a, b, la) == 0) return true;
     double va = 0.0, vb = 0.0;
     if (TryParsePureNumber(a, &va) && TryParsePureNumber(b, &vb))
         return fabs(va - vb) < 1e-6;

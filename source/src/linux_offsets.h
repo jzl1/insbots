@@ -83,5 +83,8 @@ enum InsBotsLinuxOffset
 // CBaseAnimating::GetBoneTransform(int, matrix3x4_t&) inherited by CINSPlayer
 // (CINSPlayer primary vtable slot 167, +0x29C -> 0x100219A0).
 #define INSBOTS_WIN_GET_BONE_TRANSFORM_SLOT  167
+// CBasePlayer::m_nButtons verified from CBasePlayer::UpdateButtonState
+// (server.dll sub_10103910: *(this + 473) = a2 -> 473 * 4 = 0x0764).
+#define INSBOTS_WIN_M_NBUTTONS               0x0764
 
 #endif

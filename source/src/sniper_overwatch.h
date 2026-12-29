@@ -181,6 +181,7 @@ inline bool PerchCompromised(float spotX, float spotY, float spotZ,
                              float compromisedZ, float now, float until)
 {
     if (now >= until) return false;
+    if (fabsf(spotZ - compromisedZ) > 96.0f) return false;
     float dx = spotX - compromisedX;
     float dy = spotY - compromisedY;
     return dx * dx + dy * dy <= kCompromisedRadius * kCompromisedRadius;
@@ -280,32 +281,61 @@ inline bool SniperHoldSupported(bool crouchValidated, bool hasSillCover)
     return crouchValidated || hasSillCover;
 }
 
+inline bool ClampArcOuterClear(ISniperProbe &probe, float x, float y, float z,
+                               float eyeHeight, float centerDeg, float half)
+{
+    static const float s_fracs[4] = { 0.0f, 0.25f, 0.75f, 1.0f };
+    for (int i = 0; i < 4; i++)
+    {
+        float angle = (centerDeg - half) + half * 2.0f * s_fracs[i];
+        float rad = angle * 3.14159265f / 180.0f;
+        float px = x + cosf(rad) * kSillProbeLength;
+        float py = y + sinf(rad) * kSillProbeLength;
+        if (!probe.WorldLOS(x, y, z + eyeHeight, px, py, z + eyeHeight))
+            return false;
+    }
+    return true;
+}
+
 inline float ClampArcToJambs(ISniperProbe &probe, float x, float y, float z,
                              float eyeHeight, float centerDeg, float halfSpanDeg)
 {
     float half = halfSpanDeg;
     if (half > kArcMaxHalfSpan) half = kArcMaxHalfSpan;
-    while (half > 0.0f)
+    if (half <= 0.0f) return 0.0f;
+
+    // Test center ray once: if blocked, no clamped half-angle can clear it.
+    float cRad = centerDeg * 3.14159265f / 180.0f;
+    if (!probe.WorldLOS(x, y, z + eyeHeight,
+                        x + cosf(cRad) * kSillProbeLength,
+                        y + sinf(cRad) * kSillProbeLength,
+                        z + eyeHeight))
+        return 0.0f;
+
+    // Fast path: full span already clear.
+    if (ClampArcOuterClear(probe, x, y, z, eyeHeight, centerDeg, half))
+        return half;
+
+    // Binary search over discrete 2-degree steps (same grid as half -= 2.0f).
+    int maxStep = (int)((half - 0.001f) / 2.0f);
+    if (maxStep <= 0) return 0.0f;
+    int lo = 1, hi = maxStep;
+    float best = 0.0f;
+    while (lo <= hi)
     {
-        bool clear = true;
-        for (int sample = 0; sample <= 4; sample++)
+        int mid = (lo + hi) >> 1;
+        float cand = half - (float)mid * 2.0f;
+        if (cand > 0.0f && ClampArcOuterClear(probe, x, y, z, eyeHeight, centerDeg, cand))
         {
-            float frac = (float)sample / 4.0f;
-            float angle = (centerDeg - half) + half * 2.0f * frac;
-            float rad = angle * 3.14159265f / 180.0f;
-            float px = x + cosf(rad) * kSillProbeLength;
-            float py = y + sinf(rad) * kSillProbeLength;
-            if (!probe.WorldLOS(x, y, z + eyeHeight, px, py, z + eyeHeight))
-            {
-                clear = false;
-                break;
-            }
+            best = cand;
+            hi = mid - 1;
         }
-        if (clear)
-            return half;
-        half -= 2.0f;
+        else
+        {
+            lo = mid + 1;
+        }
     }
-    return 0.0f;
+    return best;
 }
 
 inline bool AabbOverlaps(float loX, float loY, float hiX, float hiY,

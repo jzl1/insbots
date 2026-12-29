@@ -27,11 +27,13 @@
 
 #ifdef INSBOT_PROFILER
 
+bool g_InsProfEnabled = false;
+
 namespace
 {
     double s_freqD = 0.0;       // QPC ticks per second, as double
+    double s_invFreqD = 0.0;    // 1.0 / s_freqD
     bool   s_freqReady = false;
-    bool   s_enabled = false;
 
     unsigned s_frameStartLo = 0, s_frameStartHi = 0;
     unsigned s_winStartLo = 0, s_winStartHi = 0;
@@ -72,7 +74,7 @@ static double InsProf_DeltaSecs(unsigned sLo, unsigned sHi,
     unsigned lo = eLo - sLo;
     unsigned borrow = (eLo < sLo) ? 1u : 0u;
     unsigned hi = eHi - sHi - borrow;
-    return InsProf_FromHalves(hi, lo) / s_freqD;
+    return InsProf_FromHalves(hi, lo) * s_invFreqD;
 }
 
 static void InsProf_EnsureFreq()
@@ -87,6 +89,7 @@ static void InsProf_EnsureFreq()
         s_freqD = (double)(unsigned)(f.QuadPart >> 32) * 4294967296.0
                 + (double)(unsigned)f.QuadPart;
 #endif
+        s_invFreqD = (s_freqD > 0.0) ? (1.0 / s_freqD) : 0.0;
         s_freqReady = true;
     }
 }
@@ -94,13 +97,13 @@ static void InsProf_EnsureFreq()
 bool InsProf_Active()
 {
     InsProf_EnsureFreq();
-    return s_enabled;
+    return g_InsProfEnabled;
 }
 
-void InsProf_SetEnabled(bool on)
+void InsProf_SetEnabledImpl(bool on)
 {
-    if (on == s_enabled) return;
-    s_enabled = on;
+    if (on == g_InsProfEnabled) return;
+    g_InsProfEnabled = on;
     if (on)
     {
         s_winFrames = 0;
@@ -116,26 +119,25 @@ void InsProf_SetEnabled(bool on)
     }
 }
 
-void InsProf_FrameBegin()
+void InsProf_FrameBeginImpl()
 {
-    if (s_enabled) InsProf_QPC(s_frameStartLo, s_frameStartHi);
+    InsProf_QPC(s_frameStartLo, s_frameStartHi);
 }
 
-void InsProf_FrameEnd()
+void InsProf_FrameEndImpl()
 {
-    if (!s_enabled) return;
     unsigned eLo, eHi;
     InsProf_QPC(eLo, eHi);
-    double ms = InsProf_DeltaSecs(s_frameStartLo, s_frameStartHi, eLo, eHi) * 1000.0;
-    s_secs[INSPROF_FRAME] += ms / 1000.0;   // stored in seconds like every bucket
+    double secs = InsProf_DeltaSecs(s_frameStartLo, s_frameStartHi, eLo, eHi);
+    double ms = secs * 1000.0;
+    s_secs[INSPROF_FRAME] += secs;
     s_calls[INSPROF_FRAME]++;
     if (ms > s_maxFrameMs) s_maxFrameMs = ms;
     s_winFrames++;
 }
 
-void InsProf_Tick()
+void InsProf_TickImpl()
 {
-    if (!s_enabled) return;
     unsigned eLo, eHi;
     InsProf_QPC(eLo, eHi);
     double elapsed = InsProf_DeltaSecs(s_winStartLo, s_winStartHi, eLo, eHi);
@@ -184,19 +186,14 @@ void InsProf_Tick()
     memset(s_calls, 0, sizeof(s_calls));
 }
 
-CInsProfTimer::CInsProfTimer(int bucket)
-    : m_bucket(bucket), m_startLo(0), m_startHi(0), m_active(false)
+void CInsProfTimer::Start()
 {
-    if (s_enabled)
-    {
-        InsProf_QPC(m_startLo, m_startHi);
-        m_active = true;
-    }
+    InsProf_QPC(m_startLo, m_startHi);
+    m_active = true;
 }
 
-CInsProfTimer::~CInsProfTimer()
+void CInsProfTimer::Stop()
 {
-    if (!m_active) return;
     unsigned eLo, eHi;
     InsProf_QPC(eLo, eHi);
     if (m_bucket >= 0 && m_bucket < INSPROF_BUCKET_COUNT)

@@ -27,21 +27,28 @@
 extern IVEngineServer *engine;
 extern CfgVar insbot_debug;
 
-float DistanceToLineSegment(const Vector& p, const Vector& a, const Vector& b)
+float DistanceToLineSegmentSq(const Vector& p, const Vector& a, const Vector& b)
 {
     Vector ab = b - a;
     Vector ap = p - a;
     float l2 = ab.x*ab.x + ab.y*ab.y + ab.z*ab.z;
     if (l2 == 0.0f) {
         float dx = p.x - a.x, dy = p.y - a.y, dz = p.z - a.z;
-        return sqrtf(dx*dx + dy*dy + dz*dz);
+        return dx*dx + dy*dy + dz*dz;
     }
     float t = (ap.x*ab.x + ap.y*ab.y + ap.z*ab.z) / l2;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
-    Vector proj = a + ab * t;
-    float dx = p.x - proj.x, dy = p.y - proj.y, dz = p.z - proj.z;
-    return sqrtf(dx*dx + dy*dy + dz*dz);
+    float px = a.x + ab.x * t;
+    float py = a.y + ab.y * t;
+    float pz = a.z + ab.z * t;
+    float dx = p.x - px, dy = p.y - py, dz = p.z - pz;
+    return dx*dx + dy*dy + dz*dz;
+}
+
+float DistanceToLineSegment(const Vector& p, const Vector& a, const Vector& b)
+{
+    return sqrtf(DistanceToLineSegmentSq(p, a, b));
 }
 
 float SignedAngleDiff(float a, float b)

@@ -70,15 +70,18 @@ bool CInsBot::LowObstacleAhead(float yawDeg) const
     Vector shin = pos + Vector(0, 0, 14.0f);
     ray.Init(shin, shin + dir * 42.0f);
     enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &wf, &t);
-    bool shinBlocked = (t.fraction < 1.0f);
+    bool lowBlocked = (t.fraction < 1.0f);
 
-    // 2. knee (z+22): catches crates, sandbags, and obstacles up to 34u
-    Vector knee  = pos + Vector(0, 0, 22.0f);
-    ray.Init(knee, knee + dir * 42.0f);
-    enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &wf, &t);
-    bool kneeBlocked = (t.fraction < 1.0f);
+    // 2. knee (z+22): only trace if shin was clear
+    if (!lowBlocked)
+    {
+        Vector knee  = pos + Vector(0, 0, 22.0f);
+        ray.Init(knee, knee + dir * 42.0f);
+        enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &wf, &t);
+        lowBlocked = (t.fraction < 1.0f);
+    }
 
-    if (!shinBlocked && !kneeBlocked) return false;    // nothing blocking at step or knee height
+    if (!lowBlocked) return false;    // nothing blocking at step or knee height
 
     // waist: z+38 - must be clear (full wall blocks here too - not hoppable)
     Vector waist = pos + Vector(0, 0, 38);
@@ -127,6 +130,14 @@ bool CInsBot::LowObstacleAhead(float yawDeg) const
 // are actually there, not because nav_generate over-flagged an area as CROUCH.
 bool CInsBot::LowCeilingAhead(float yawDeg) const
 {
+    float now = Now();
+    float yawDelta = fabsf(SignedAngleDiff(yawDeg, m_lowCeilingYaw));
+    if (now >= 0.0f && now < m_nextLowCeilingCheck && (m_nextLowCeilingCheck - now) <= 0.5f
+        && yawDelta <= 20.0f)
+    {
+        return m_lowCeilingCache;
+    }
+
     Vector pos = m_info->GetAbsOrigin();
     float yr = yawDeg * (3.14159265f / 180.0f);
     Vector dir(cosf(yr), sinf(yr), 0);
@@ -135,18 +146,21 @@ bool CInsBot::LowCeilingAhead(float yawDeg) const
     Ray_t ray; trace_t t;
 
     Vector knee = pos + Vector(0, 0, 24);
-    Vector head = pos + Vector(0, 0, 62);
-
     ray.Init(knee, knee + dir * 45.0f);
     enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &wf, &t);
-    bool kneeClear = (t.fraction >= 1.0f);
+    bool result = false;
+    if (t.fraction >= 1.0f)
+    {
+        Vector head = pos + Vector(0, 0, 62);
+        ray.Init(head, head + dir * 45.0f);
+        enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &wf, &t);
+        result = (t.fraction < 1.0f);
+    }
 
-    ray.Init(head, head + dir * 45.0f);
-    enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &wf, &t);
-    bool headBlocked = (t.fraction < 1.0f);
-
-    // head blocked but knees clear = low overhang (a wall blocks both = not a duck case)
-    return kneeClear && headBlocked;
+    m_nextLowCeilingCheck = now + 0.15f;
+    m_lowCeilingYaw = yawDeg;
+    m_lowCeilingCache = result;
+    return result;
 }
 
 // no standing headroom at p (used to confirm a CROUCH-flagged waypoint really is low)
@@ -306,6 +320,13 @@ bool CInsBot::ProbeUpcomingDoorwayRunway(DoorwayRunwayState &outRunway)
 bool CInsBot::VerifyDoorwayHullClearance(DoorwayRunwayState &runway)
 {
     if (!enginetrace || !runway.active) return true;
+    float now = Now();
+    if (now >= 0.0f && now < m_nextDoorwayHullCheck && (m_nextDoorwayHullCheck - now) <= 0.5f)
+    {
+        runway.doorClear = m_doorwayHullCache;
+        return m_doorwayHullCache;
+    }
+    m_nextDoorwayHullCheck = now + 0.15f;
 
     Vector start = runway.center - runway.normal * 30.0f;
     Vector end   = runway.center + runway.normal * 48.0f;
@@ -337,10 +358,13 @@ bool CInsBot::VerifyDoorwayHullClearance(DoorwayRunwayState &runway)
             }
         }
         runway.doorClear = false;
+        m_doorwayHullCache = false;
         return false;
     }
 
+    runway.isSwingDoor = false;
     runway.doorClear = true;
+    m_doorwayHullCache = true;
     return true;
 }
 
@@ -351,7 +375,8 @@ bool CInsBot::TeammateInDoorwayCorridor(const DoorwayRunwayState &runway, int my
     Vector toMe = pos - runway.center;
     float myAlongNormal = toMe.x * runway.normal.x + toMe.y * runway.normal.y;
 
-    for (int i = 0; i < gpGlobals->maxClients; i++)
+    int limit = gpGlobals->maxClients < 64 ? gpGlobals->maxClients : 64;
+    for (int i = 0; i < limit; i++)
     {
         if (i == mySlot) continue;
         const CInsBot *other = &g_Bots.m_bots[i];
@@ -507,9 +532,13 @@ bool CInsBot::ChokeAhead(float yawDeg, Vector *chokeOut) const
             ray.Init(center + Vector(0, 0, 36), lateral + Vector(0, 0, 36));
             enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &wf, &tr);
             bool waistBlocked = tr.startsolid || tr.allsolid || tr.fraction < 1.0f;
-            ray.Init(center + Vector(0, 0, 62), lateral + Vector(0, 0, 62));
-            enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &wf, &tr);
-            bool upperBlocked = tr.startsolid || tr.allsolid || tr.fraction < 1.0f;
+            bool upperBlocked = false;
+            if (waistBlocked)
+            {
+                ray.Init(center + Vector(0, 0, 62), lateral + Vector(0, 0, 62));
+                enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &wf, &tr);
+                upperBlocked = tr.startsolid || tr.allsolid || tr.fraction < 1.0f;
+            }
             if (waistBlocked && upperBlocked)
             {
                 unavailableSides++;

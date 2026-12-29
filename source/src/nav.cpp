@@ -53,6 +53,7 @@ float g_navNarrowPenalty   = 50.0f;   // soft penalty for walk portals narrower 
 #define INSBOT_MAX_DANGER_ZONES 64
 static Vector s_dangerPos[INSBOT_MAX_DANGER_ZONES];
 static float  s_dangerRadius[INSBOT_MAX_DANGER_ZONES];
+static float  s_dangerRadiusSq[INSBOT_MAX_DANGER_ZONES];
 static int    s_dangerCount = 0;
 
 float g_navDangerPenalty = 6000.0f; // added per area inside a danger zone
@@ -96,8 +97,10 @@ void NavAddDangerZone(const Vector &center, float radius)
 {
     if (s_dangerCount < INSBOT_MAX_DANGER_ZONES)
     {
+        float r = (radius < 0.0f) ? 0.0f : radius;
         s_dangerPos[s_dangerCount] = center;
-        s_dangerRadius[s_dangerCount] = (radius < 0.0f) ? 0.0f : radius;
+        s_dangerRadius[s_dangerCount] = r;
+        s_dangerRadiusSq[s_dangerCount] = r * r;
         s_dangerCount++;
     }
 }
@@ -278,17 +281,26 @@ void CNavMesh::ResetPhysicalPortalCache()
         m_physicalPortalCache[i].tight = false;
         m_physicalPortalCache[i].halfSpan = 0.0f;
     }
+    for (int i = 0; i < 512; i++)
+    {
+        m_physicalStepCache[i].mapHash = 0;
+        m_physicalStepCache[i].fromIdx = -1;
+        m_physicalStepCache[i].toIdx = -1;
+        m_physicalStepCache[i].sampleTime = 0.0f;
+        m_physicalStepCache[i].valid = false;
+        m_physicalStepCache[i].ok = false;
+        m_physicalStepCache[i].stepHeight = 0.0f;
+    }
 }
 
 CNavMesh::PhysicalPortalEntry &CNavMesh::ResolvePhysicalPortalCacheEntry(
     unsigned int key, int fromIdx, int toIdx) const
 {
     // Four-way set associativity retains several unrelated edges that share
-    // a hash bucket. The direct-mapped cache repeatedly evicted alternating
-    // path edges, forcing full hull sweeps even while their geometry was
-    // unchanged. Keep the same 1024-entry memory budget and use the oldest
-    // sample as the deterministic replacement victim.
+    // a hash bucket. Always scan all 4 ways for an exact hit first so an
+    // invalid earlier way can never shadow a live hit in a later way.
     int base = (int)(key & 1023u) & ~3;
+    int firstEmpty = -1;
     int oldest = base;
     for (int way = 0; way < 4; way++)
     {
@@ -297,11 +309,39 @@ CNavMesh::PhysicalPortalEntry &CNavMesh::ResolvePhysicalPortalCacheEntry(
             && entry.fromIdx == fromIdx && entry.toIdx == toIdx)
             return entry;
         if (!entry.valid || entry.mapHash != m_mapHash)
-            return entry;
-        if (entry.sampleTime < m_physicalPortalCache[oldest].sampleTime)
+        {
+            if (firstEmpty < 0) firstEmpty = base + way;
+        }
+        else if (entry.sampleTime < m_physicalPortalCache[oldest].sampleTime)
+        {
             oldest = base + way;
+        }
     }
-    return m_physicalPortalCache[oldest];
+    return m_physicalPortalCache[firstEmpty >= 0 ? firstEmpty : oldest];
+}
+
+CNavMesh::PhysicalStepEntry &CNavMesh::ResolvePhysicalStepCacheEntry(
+    unsigned int key, int fromIdx, int toIdx) const
+{
+    int base = (int)(key & 511u) & ~3;
+    int firstEmpty = -1;
+    int oldest = base;
+    for (int way = 0; way < 4; way++)
+    {
+        PhysicalStepEntry &entry = m_physicalStepCache[base + way];
+        if (entry.valid && entry.mapHash == m_mapHash
+            && entry.fromIdx == fromIdx && entry.toIdx == toIdx)
+            return entry;
+        if (!entry.valid || entry.mapHash != m_mapHash)
+        {
+            if (firstEmpty < 0) firstEmpty = base + way;
+        }
+        else if (entry.sampleTime < m_physicalStepCache[oldest].sampleTime)
+        {
+            oldest = base + way;
+        }
+    }
+    return m_physicalStepCache[firstEmpty >= 0 ? firstEmpty : oldest];
 }
 
 void CNavMesh::Free()
@@ -1001,9 +1041,10 @@ bool CNavMesh::LoadInPlace(const char *path)
         return false;
     }
 
-    // Resolve all serialized connections into one flat edge buffer. The
-    // capacity includes the maximum four directed edges a ladder can append.
-    s.edgeCapacity = s.connTotal + m_ladderCount * 4;
+    // Resolve all serialized connections into one flat edge buffer. A ladder
+    // can emit up to 7 directed edges (bottom -> topForward/Left/Right = 3,
+    // plus up to 4 top areas -> bottom = 4).
+    s.edgeCapacity = s.connTotal + m_ladderCount * 7;
     s.edgeOffsets = (int *)calloc(areaCount + 1, sizeof(int));
     s.edgeCounts = (int *)calloc(areaCount, sizeof(int));
     s.extraOffsets = (int *)calloc(areaCount, sizeof(int));
@@ -1253,7 +1294,7 @@ bool CNavMesh::LoadInPlace(const char *path)
             if (!meta.valid || meta.kind != NAV_EDGE_WALK) continue;
             Vector mid, axis;
             float halfSpan = 0.0f;
-            if (GetPortalMerged(i, m_areas[i].connIdx[c], mid, axis, halfSpan))
+            if (ComputePortalMerged(i, m_areas[i].connIdx[c], mid, axis, halfSpan))
             {
                 meta.costMidX = mid.x;
                 meta.costMidY = mid.y;
@@ -1409,19 +1450,19 @@ bool CNavMesh::LoadInPlace(const char *path)
     m_sccCount = sccCount;
     m_sccReachWords = 0;
     m_sccReach = 0;
-    if (sccCount <= 512)
+    if (sccCount <= 2048)
     {
         m_sccReachWords = (sccCount + 31) / 32;
         m_sccReach = (unsigned int *)calloc(
             (size_t)sccCount * (size_t)m_sccReachWords, sizeof(unsigned int));
-        unsigned char *sccAdj = (unsigned char *)calloc(
-            (size_t)sccCount * (size_t)sccCount, sizeof(unsigned char));
+        unsigned int *sccAdjBits = (unsigned int *)calloc(
+            (size_t)sccCount * (size_t)m_sccReachWords, sizeof(unsigned int));
         int *sccStack2 = (int *)malloc((size_t)sccCount * sizeof(int));
         unsigned char *sccSeen = (unsigned char *)calloc((size_t)sccCount, sizeof(unsigned char));
-        if (!m_sccReach || !sccAdj || !sccStack2 || !sccSeen)
+        if (!m_sccReach || !sccAdjBits || !sccStack2 || !sccSeen)
         {
             free(m_sccReach); m_sccReach = 0;
-            free(sccAdj); free(sccStack2); free(sccSeen);
+            free(sccAdjBits); free(sccStack2); free(sccSeen);
             free(sccIndex); free(sccVisited); free(dfsOrder); free(dfsStack); free(dfsEdge);
             free(revCount); free(revOffset); free(revEdges); free(revCursor); free(sccStack);
             NAVLOAD_ERR("[insbots] nav load failed: out of memory building SCC reachability\n");
@@ -1436,7 +1477,8 @@ bool CNavMesh::LoadInPlace(const char *path)
                 const int nb = m_areas[i].connIdx[c];
                 if (nb < 0 || nb >= m_count) continue;
                 const int to = m_areas[nb].strongComponent;
-                if (from != to) sccAdj[from * sccCount + to] = 1;
+                if (from != to)
+                    sccAdjBits[from * m_sccReachWords + (to >> 5)] |= (1u << (to & 31));
             }
         }
         for (int from = 0; from < sccCount; from++)
@@ -1450,17 +1492,28 @@ bool CNavMesh::LoadInPlace(const char *path)
                 const int node = sccStack2[--depth];
                 m_sccReach[from * m_sccReachWords + (node >> 5)]
                     |= (1u << (node & 31));
-                for (int to = 0; to < sccCount; to++)
+                const unsigned int *row = &sccAdjBits[node * m_sccReachWords];
+                for (int w = 0; w < m_sccReachWords; w++)
                 {
-                    if (sccAdj[node * sccCount + to] && !sccSeen[to])
+                    unsigned int bits = row[w];
+                    while (bits)
                     {
-                        sccSeen[to] = 1;
-                        sccStack2[depth++] = to;
+                        unsigned int lsb = bits & (0u - bits);
+                        int bit = 0;
+                        unsigned int tmp = lsb;
+                        while (tmp > 1u) { tmp >>= 1; bit++; }
+                        int to = (w << 5) + bit;
+                        bits ^= lsb;
+                        if (to < sccCount && !sccSeen[to])
+                        {
+                            sccSeen[to] = 1;
+                            sccStack2[depth++] = to;
+                        }
                     }
                 }
             }
         }
-        free(sccAdj); free(sccStack2); free(sccSeen);
+        free(sccAdjBits); free(sccStack2); free(sccSeen);
     }
 
     free(sccIndex); free(sccVisited); free(dfsOrder); free(dfsStack); free(dfsEdge);
@@ -1513,6 +1566,14 @@ bool CNavMesh::LoadInPlace(const char *path)
         {
             if (!(a.hidingSpots[h].flags & SNIPER_SPOT_EXPOSED) && foundSnipers < tempSniperCap)
                 tempSnipers[foundSnipers++] = a.hidingSpots[h];
+        }
+        // Per-area hidingSpots are never read after copying into m_sniperSpots;
+        // release the per-area allocations immediately to cut map heap usage.
+        if (a.hidingSpots)
+        {
+            free(a.hidingSpots);
+            a.hidingSpots = 0;
+            a.hidingSpotCount = 0;
         }
 
         HidingSpot sp;
@@ -1626,38 +1687,32 @@ int CNavMesh::FindArea(const Vector &pos) const
     // the far side win even though the bot was physically standing on this one.
     // The spatial grid limits this pass to the 3x3 cells around the position
     // instead of scanning every area on the map.
+    // BuildGrid inserts every area into every cell its [lo..hi] XY rectangle
+    // overlaps using the exact same cell index formula, so any area containing
+    // (pos.x, pos.y) is guaranteed to reside in cell (cx, cy).
     if (m_gridStart && m_gridW > 0 && m_gridH > 0)
     {
         int cx = (int)((pos.x - m_gridMinX) / m_gridCell);
         int cy = (int)((pos.y - m_gridMinY) / m_gridCell);
-        if (cx < 0) cx = 0; else if (cx >= m_gridW) cx = m_gridW - 1;
-        if (cy < 0) cy = 0; else if (cy >= m_gridH) cy = m_gridH - 1;
-        for (int dy = -1; dy <= 1; dy++)
+        if (cx >= 0 && cx < m_gridW && cy >= 0 && cy < m_gridH)
         {
-            const int yy = cy + dy;
-            if (yy < 0 || yy >= m_gridH) continue;
-            for (int dx = -1; dx <= 1; dx++)
+            const int cell = cy * m_gridW + cx;
+            for (int k = m_gridStart[cell]; k < m_gridStart[cell + 1]; k++)
             {
-                const int xx = cx + dx;
-                if (xx < 0 || xx >= m_gridW) continue;
-                const int cell = yy * m_gridW + xx;
-                for (int k = m_gridStart[cell]; k < m_gridStart[cell + 1]; k++)
-                {
-                    const int i = m_gridCells[k];
-                    const NavAreaData &a = m_areas[i];
-                    if (pos.x < a.lo.x || pos.x > a.hi.x) continue;
-                    if (pos.y < a.lo.y || pos.y > a.hi.y) continue;
+                const int i = m_gridCells[k];
+                const NavAreaData &a = m_areas[i];
+                if (pos.x < a.lo.x || pos.x > a.hi.x) continue;
+                if (pos.y < a.lo.y || pos.y > a.hi.y) continue;
 
-                    float surfaceZ = GetZ(i, pos.x, pos.y);
-                    if (surfaceZ > testZ) continue;          // area is above the bot
-                    if (surfaceZ < pos.z - 120.0f) continue; // too far beneath the bot
-                    if (surfaceZ > bestSurfaceZ + NAV_LOOKUP_TIE_EPS
-                        || (fabsf(surfaceZ - bestSurfaceZ) <= NAV_LOOKUP_TIE_EPS
-                            && (best < 0 || i < best)))
-                    {
-                        bestSurfaceZ = surfaceZ;
-                        best = i;
-                    }
+                float surfaceZ = GetZ(i, pos.x, pos.y);
+                if (surfaceZ > testZ) continue;          // area is above the bot
+                if (surfaceZ < pos.z - 120.0f) continue; // too far beneath the bot
+                if (surfaceZ > bestSurfaceZ + NAV_LOOKUP_TIE_EPS
+                    || (fabsf(surfaceZ - bestSurfaceZ) <= NAV_LOOKUP_TIE_EPS
+                        && (best < 0 || i < best)))
+                {
+                    bestSurfaceZ = surfaceZ;
+                    best = i;
                 }
             }
         }
@@ -1721,7 +1776,9 @@ int CNavMesh::FindArea(const Vector &pos) const
             float minCellD2 = 3.4e38f;
             for (int yy = y0; yy <= y1; yy++)
             {
-                for (int xx = x0; xx <= x1; xx++)
+                const bool midRow = (ring > 0 && yy > cy - ring && yy < cy + ring);
+                const int xStep = midRow ? ((x1 > x0) ? (x1 - x0) : 1) : 1;
+                for (int xx = x0; xx <= x1; xx += xStep)
                 {
                     const int dcx = (xx < cx) ? cx - xx : xx - cx;
                     const int dcy = (yy < cy) ? cy - yy : yy - cy;
@@ -1743,6 +1800,11 @@ int CNavMesh::FindArea(const Vector &pos) const
                     for (int k = m_gridStart[cell]; k < m_gridStart[cell + 1]; k++)
                     {
                         const int i = m_gridCells[k];
+                        // Deduplicate multi-cell areas so one tile cannot fill
+                        // all 4 candidate slots and repeat the same trace 4x.
+                        if (cand[0].idx == i || cand[1].idx == i
+                            || cand[2].idx == i || cand[3].idx == i)
+                            continue;
                         const NavAreaData &a = m_areas[i];
                         float x = pos.x;
                         float y = pos.y;
@@ -1894,7 +1956,9 @@ int CNavMesh::FindNearestArea(const Vector &pos) const
             float minCellD2 = 3.4e38f;
             for (int yy = y0; yy <= y1; yy++)
             {
-                for (int xx = x0; xx <= x1; xx++)
+                const bool midRow = (ring > 0 && yy > cy - ring && yy < cy + ring);
+                const int xStep = midRow ? ((x1 > x0) ? (x1 - x0) : 1) : 1;
+                for (int xx = x0; xx <= x1; xx += xStep)
                 {
                     const int dcx = (xx < cx) ? cx - xx : xx - cx;
                     const int dcy = (yy < cy) ? cy - yy : yy - cy;
@@ -2286,44 +2350,6 @@ static bool NavPhysicalPortalStandingHull(float x, float y, float zTop,
     }
     return false;
 }
-
-// Cheap hull trace used as a dynamic-state token for the cached probe. A
-// closed door, a moving prop, or a destroyed breakable changes the hit entity,
-// fraction, or end position and therefore invalidates the cached result.
-static unsigned int NavPhysicalPortalStateSignature(const CNavMesh &mesh,
-                                                    int fromIdx, int toIdx)
-{
-    if (!enginetrace) return 0;
-    const NavAreaData *from = mesh.Area(fromIdx);
-    const NavAreaData *to = mesh.Area(toIdx);
-    if (!from || !to) return 0;
-    Vector portal, axis;
-    if (!NavPhysicalPortalCandidate(mesh, fromIdx, toIdx, portal, axis))
-        return 0;
-    Vector travel = to->center - from->center;
-    float len = sqrtf(travel.x * travel.x + travel.y * travel.y);
-    if (len < 0.5f) return 0;
-    Vector normal(travel.x / len, travel.y / len, 0.0f);
-    Vector start = portal - normal * 56.0f;
-    Vector end = portal + normal * 56.0f;
-    start.z = mesh.GetZ(fromIdx, start.x, start.y) + 8.0f;
-    end.z = mesh.GetZ(toIdx, end.x, end.y) + 8.0f;
-
-    CTraceFilterWorldAndPropsOnly filter;
-    Ray_t ray;
-    trace_t tr;
-    ray.Init(start, end, Vector(-16.0f, -16.0f, 0.0f),
-             Vector(16.0f, 16.0f, 72.0f));
-    enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &tr);
-
-    unsigned int hash = 2166136261u;
-    hash = (hash ^ (unsigned int)(size_t)tr.m_pEnt) * 16777619u;
-    hash = (hash ^ (unsigned int)(int)(tr.fraction * 100000.0f)) * 16777619u;
-    hash = (hash ^ (unsigned int)(int)(tr.endpos.x * 16.0f)) * 16777619u;
-    hash = (hash ^ (unsigned int)(int)(tr.endpos.y * 16.0f)) * 16777619u;
-    hash = (hash ^ (unsigned int)(int)(tr.endpos.z * 16.0f)) * 16777619u;
-    return hash;
-}
 #endif
 
 bool CNavMesh::GetPhysicalPortal(int fromIdx, int toIdx, Vector &center,
@@ -2366,13 +2392,14 @@ bool CNavMesh::GetPhysicalPortal(int fromIdx, int toIdx, Vector &center,
                                  ^ ((unsigned int)toIdx * 19349663u);
     PhysicalPortalEntry &cached = ResolvePhysicalPortalCacheEntry(key, fromIdx, toIdx);
     float now = gpGlobals ? gpGlobals->curtime : 0.0f;
-    const unsigned int stateSignature =
-        NavPhysicalPortalStateSignature(*this, fromIdx, toIdx);
+    // The sweep below uses CTraceFilterWorldAndPropsOnly (static BSP and
+    // static props only), which cannot change during a level. Reuse cached
+    // results directly without running a per-hit hull trace, and refresh
+    // sampleTime on hit for true LRU replacement.
     if (cached.valid && cached.mapHash == m_mapHash
-        && cached.fromIdx == fromIdx && cached.toIdx == toIdx
-        && now >= cached.sampleTime && now - cached.sampleTime <= 30.0f
-        && cached.stateSignature == stateSignature)
+        && cached.fromIdx == fromIdx && cached.toIdx == toIdx)
     {
+        cached.sampleTime = now;
         if (cached.tight)
         {
             center = cached.center;
@@ -2386,7 +2413,7 @@ bool CNavMesh::GetPhysicalPortal(int fromIdx, int toIdx, Vector &center,
     cached.fromIdx = fromIdx;
     cached.toIdx = toIdx;
     cached.sampleTime = now;
-    cached.stateSignature = stateSignature;
+    cached.stateSignature = 0;
     cached.valid = true;
     cached.tight = false;
     cached.halfSpan = 0.0f;
@@ -2520,6 +2547,26 @@ bool CNavMesh::GetPhysicalStep(int fromIdx, int toIdx, float &stepHeight) const
     const NavAreaData *from = Area(fromIdx);
     const NavAreaData *to = Area(toIdx);
     if (!from || !to) return false;
+#ifndef TESTING_NATIVE
+    unsigned int key = m_mapHash ^ ((unsigned int)fromIdx * 73856093u)
+                                 ^ ((unsigned int)toIdx * 19349663u);
+    PhysicalStepEntry &cached = ResolvePhysicalStepCacheEntry(key, fromIdx, toIdx);
+    float now = gpGlobals ? gpGlobals->curtime : 0.0f;
+    if (cached.valid && cached.mapHash == m_mapHash
+        && cached.fromIdx == fromIdx && cached.toIdx == toIdx)
+    {
+        cached.sampleTime = now;
+        stepHeight = cached.stepHeight;
+        return cached.ok;
+    }
+    cached.mapHash = m_mapHash;
+    cached.fromIdx = fromIdx;
+    cached.toIdx = toIdx;
+    cached.sampleTime = now;
+    cached.valid = true;
+    cached.ok = false;
+    cached.stepHeight = 0.0f;
+#endif
     NavEdgeMeta meta;
     if (!GetEdgeMeta(fromIdx, toIdx, meta) || !meta.valid
         || (meta.kind != NAV_EDGE_WALK && meta.kind != NAV_EDGE_JUMP))
@@ -2576,6 +2623,10 @@ bool CNavMesh::GetPhysicalStep(int fromIdx, int toIdx, float &stepHeight) const
     float fromZ = TraceFloorZ(fromIdx, fromPoint.x, fromPoint.y, meta.midZ);
     float toZ = TraceFloorZ(toIdx, toPoint.x, toPoint.y, meta.midZ);
     stepHeight = toZ - fromZ;
+#ifndef TESTING_NATIVE
+    cached.ok = true;
+    cached.stepHeight = stepHeight;
+#endif
     return true;
 }
 
@@ -2884,7 +2935,7 @@ void CNavMesh::MarkBadConnection(int fromIdx, int toIdx)
             if (a.connBad[k] < 255)
             {
                 a.connBad[k]++;
-                InvalidateCostCache();
+                if (a.connBad[k] >= 2) InvalidateCostCache();
             }
             return;
         }
@@ -2900,8 +2951,9 @@ void CNavMesh::MarkGoodConnection(int fromIdx, int toIdx)
         {
             if (a.connBad[k] > 0)
             {
+                bool affectedCost = (a.connBad[k] >= 2);
                 a.connBad[k]--;
-                InvalidateCostCache();
+                if (affectedCost) InvalidateCostCache();
             }
             return;
         }
@@ -3037,6 +3089,26 @@ bool CNavMesh::GetPortalMerged(int fromIdx, int toIdx, Vector &mid, Vector &axis
 {
     const NavAreaData *a = Area(fromIdx);
     if (!a || !a->connMeta) return false;
+    for (int k = 0; k < a->connCount; k++)
+    {
+        if (a->connIdx[k] != toIdx) continue;
+        const NavEdgeMeta &meta = a->connMeta[k];
+        if (!meta.valid || meta.kind != NAV_EDGE_WALK) continue;
+        mid.x = meta.costMidX;
+        mid.y = meta.costMidY;
+        mid.z = meta.costMidZ;
+        axis = (meta.axisY > 0.5f) ? Vector(0.0f, 1.0f, 0.0f) : Vector(1.0f, 0.0f, 0.0f);
+        halfSpan = meta.costHalfSpan;
+        return true;
+    }
+    return false;
+}
+
+bool CNavMesh::ComputePortalMerged(int fromIdx, int toIdx, Vector &mid, Vector &axis,
+                                   float &halfSpan) const
+{
+    const NavAreaData *a = Area(fromIdx);
+    if (!a || !a->connMeta) return false;
 
     const NavEdgeMeta *base = 0;
     for (int k = 0; k < a->connCount; k++)
@@ -3127,32 +3199,46 @@ float CNavMesh::EdgeCost(int fromIdx, int toIdx, int connSlot, int seed) const
 {
     const NavAreaData &from = m_areas[fromIdx];
     const NavAreaData &to = m_areas[toIdx];
-    Vector step = to.center - from.center;
-    float cost = step.Length();
+    const NavEdgeMeta *meta = (from.connMeta && connSlot >= 0) ? &from.connMeta[connSlot] : 0;
 
     int ladderIdx = -1;
     bool ladderUp = false;
-    bool ladderEdge = GetLadderConnection(fromIdx, toIdx, ladderIdx, ladderUp);
-    const NavEdgeMeta *meta = (from.connMeta && connSlot >= 0) ? &from.connMeta[connSlot] : 0;
+    bool ladderEdge = false;
+    if (from.ladderConnCount > 0 && meta && meta->valid
+        && (meta->kind == NAV_EDGE_LADDER_UP || meta->kind == NAV_EDGE_LADDER_DOWN)
+        && from.connLadder && connSlot >= 0 && from.connLadder[connSlot] != 0)
+    {
+        int code = from.connLadder[connSlot];
+        ladderIdx = (code > 0 ? code : -code) - 1;
+        if (ladderIdx >= 0 && ladderIdx < m_ladderCount)
+        {
+            ladderEdge = true;
+            ladderUp = (meta->kind == NAV_EDGE_LADDER_UP);
+        }
+    }
+
     const bool walkPortal = !ladderEdge && meta && meta->valid && meta->kind == NAV_EDGE_WALK;
+    float cost;
+    const float dzStep = to.center.z - from.center.z;
     if (walkPortal)
     {
         cost = meta->costLength;
+        if (dzStep < -120.0f) cost += 400.0f;
     }
-
-    if (ladderEdge)
+    else if (ladderEdge)
     {
         const NavLadderData *ladder = Ladder(ladderIdx);
         float climbLen = ladder ? ladder->length : 0.0f;
-        float minClimb = fabsf(step.z);
+        float minClimb = fabsf(dzStep);
         if (climbLen < minClimb) climbLen = minClimb;
         cost = climbLen + m_costParams.ladderPenalty;
         if (ladderUp) cost += m_costParams.ladderUpPenalty;
     }
-    else if (step.z < -120.0f)
+    else
     {
-        // Falling off a roof is discouraged, but not forbidden.
-        cost += 400.0f;
+        Vector step = to.center - from.center;
+        cost = step.Length();
+        if (dzStep < -120.0f) cost += 400.0f;
     }
 
     if (walkPortal && m_costParams.narrowPenalty > 0.0f)
@@ -3177,8 +3263,7 @@ float CNavMesh::EdgeCost(int fromIdx, int toIdx, int connSlot, int seed) const
             float dx = p.x - s_dangerPos[z].x;
             float dy = p.y - s_dangerPos[z].y;
             float dz = p.z - s_dangerPos[z].z;
-            float r = s_dangerRadius[z];
-            if (dx * dx + dy * dy + dz * dz * 4.0f < r * r)
+            if (dx * dx + dy * dy + dz * dz * 4.0f < s_dangerRadiusSq[z])
             {
                 cost += m_costParams.dangerPenalty;
                 break;
@@ -3240,6 +3325,12 @@ NavSearchResult CNavMesh::SearchWithContext(int startIdx, int goalIdx, int seed,
         result.status = NAV_SEARCH_COMPONENT_MISMATCH;
         return result;
     }
+    if (m_sccReach && !SccReachable(m_areas[startIdx].strongComponent,
+                                    m_areas[goalIdx].strongComponent))
+    {
+        result.status = NAV_SEARCH_UNREACHABLE;
+        return result;
+    }
     if (startIdx == goalIdx)
     {
         result.status = NAV_SEARCH_OK;
@@ -3251,15 +3342,9 @@ NavSearchResult CNavMesh::SearchWithContext(int startIdx, int goalIdx, int seed,
 
     const Vector &goalPos = m_areas[goalIdx].center;
 
-    // Binary min-heap open list with lazy deletion. Improved nodes are
-    // re-pushed; stale duplicates are skipped when popped.
-    if ((size_t)m_count > ((size_t)0x7FFFFFFF / 2 - 16))
-    {
-        result.status = NAV_SEARCH_ALLOC_FAILURE;
-        return result;
-    }
-    int need = m_count * 2 + 16;
-    if (!EnsureSearchNodes(ctx, m_count) || !EnsureSearchHeap(ctx, need))
+    // Indexed binary min-heap open list (O(log N) decrease-key via heapPos).
+    // Each node appears at most once, so heap size never exceeds m_count.
+    if (!EnsureSearchNodes(ctx, m_count) || !EnsureSearchHeap(ctx, m_count + 16))
     {
         result.status = NAV_SEARCH_ALLOC_FAILURE;
         return result;
@@ -3272,6 +3357,7 @@ NavSearchResult CNavMesh::SearchWithContext(int startIdx, int goalIdx, int seed,
     S[startIdx].g = 0.0f;
     S[startIdx].f = (goalPos - A[startIdx].center).Length();
     S[startIdx].parent = -1;
+    S[startIdx].heapPos = 0;
     S[startIdx].openMark = ctx.mark;
     open[openCount++] = startIdx;
 
@@ -3286,22 +3372,28 @@ NavSearchResult CNavMesh::SearchWithContext(int startIdx, int goalIdx, int seed,
         }
 
         int cur = open[0];
-        open[0] = open[--openCount];
-        int pi = 0;
-        for (;;)
+        S[cur].heapPos = -1;
+        --openCount;
+        if (openCount > 0)
         {
-            int l = pi * 2 + 1;
-            int r = l + 1;
-            int smallest = pi;
-            if (l < openCount && S[open[l]].f < S[open[smallest]].f) smallest = l;
-            if (r < openCount && S[open[r]].f < S[open[smallest]].f) smallest = r;
-            if (smallest == pi) break;
-            int t = open[smallest];
-            open[smallest] = open[pi];
-            open[pi] = t;
-            pi = smallest;
+            int moved = open[openCount];
+            float movedF = S[moved].f;
+            int pi = 0;
+            for (;;)
+            {
+                int l = pi * 2 + 1;
+                if (l >= openCount) break;
+                int r = l + 1;
+                int smallest = (r < openCount && S[open[r]].f < S[open[l]].f) ? r : l;
+                if (movedF <= S[open[smallest]].f) break;
+                int child = open[smallest];
+                open[pi] = child;
+                S[child].heapPos = pi;
+                pi = smallest;
+            }
+            open[pi] = moved;
+            S[moved].heapPos = pi;
         }
-        if (S[cur].closedMark == ctx.mark) continue;
 
         if (cur == goalIdx)
         {
@@ -3348,33 +3440,37 @@ NavSearchResult CNavMesh::SearchWithContext(int startIdx, int goalIdx, int seed,
             if (S[nb].closedMark == ctx.mark) continue;
             float cost = EdgeCost(cur, nb, k, seed);
             float g = S[cur].g + cost;
-            if (S[nb].openMark == ctx.mark && g >= S[nb].g) continue;
-            S[nb].g = g;
-            S[nb].f = g + (goalPos - A[nb].center).Length();
-            S[nb].parent = cur;
-            S[nb].openMark = ctx.mark;
-
-            if (openCount >= ctx.heapCapacity)
+            int ci;
+            if (S[nb].openMark == ctx.mark)
             {
-                int newCap = ctx.heapCapacity * 2 + 16;
-                if (newCap <= ctx.heapCapacity || !EnsureSearchHeap(ctx, newCap))
-                {
-                    result.status = NAV_SEARCH_ALLOC_FAILURE;
-                    return result;
-                }
-                open = ctx.heap;
+                if (g >= S[nb].g) continue;
+                float h = S[nb].f - S[nb].g;
+                S[nb].g = g;
+                S[nb].f = g + h;
+                S[nb].parent = cur;
+                ci = S[nb].heapPos;
             }
-            int ci = openCount++;
-            open[ci] = nb;
+            else
+            {
+                S[nb].g = g;
+                S[nb].f = g + (goalPos - A[nb].center).Length();
+                S[nb].parent = cur;
+                S[nb].openMark = ctx.mark;
+                ci = openCount++;
+            }
+
+            float nbF = S[nb].f;
             while (ci > 0)
             {
                 int par = (ci - 1) >> 1;
-                if (S[open[par]].f <= S[open[ci]].f) break;
-                int t = open[par];
-                open[par] = open[ci];
-                open[ci] = t;
+                int parNode = open[par];
+                if (S[parNode].f <= nbF) break;
+                open[ci] = parNode;
+                S[parNode].heapPos = ci;
                 ci = par;
             }
+            open[ci] = nb;
+            S[nb].heapPos = ci;
         }
     }
     result.status = NAV_SEARCH_UNREACHABLE;
@@ -3409,20 +3505,30 @@ float CNavMesh::GetPathCost(int startIdx, int goalIdx, int seed)
         m_lastSearchStatus = NAV_SEARCH_COMPONENT_MISMATCH;
         return -1.0f;
     }
+    if (m_sccReach && !SccReachable(m_areas[startIdx].strongComponent,
+                                    m_areas[goalIdx].strongComponent))
+    {
+        m_lastSearchStatus = NAV_SEARCH_UNREACHABLE;
+        return -1.0f;
+    }
 
-    // Deterministic cost queries are cached. Jittered and danger-aware
-    // queries deliberately bypass the cache.
+    // Deterministic cost queries use a 4-way set-associative cache (64 sets).
+    // Jittered and danger-aware queries deliberately bypass the cache.
+    const unsigned int costHash = ((unsigned int)startIdx * 73856093u)
+                                ^ ((unsigned int)goalIdx * 19349663u);
+    const int costBase = (int)((costHash & 63u) << 2);
     if (seed == 0 && !m_costParams.dangerEnabled)
     {
-        for (int i = 0; i < 256; i++)
+        for (int way = 0; way < 4; way++)
         {
-            if (m_costCache[i].stamp == m_costStamp
-                && m_costCache[i].from == startIdx
-                && m_costCache[i].to == goalIdx)
+            CostEntry &ce = m_costCache[costBase + way];
+            if (ce.stamp == m_costStamp
+                && ce.from == startIdx
+                && ce.to == goalIdx)
             {
-                m_costCache[i].seq = ++m_costSeq;
-                m_lastSearchStatus = (NavSearchStatus)m_costCache[i].status;
-                return m_costCache[i].cost;
+                ce.seq = ++m_costSeq;
+                m_lastSearchStatus = (NavSearchStatus)ce.status;
+                return ce.cost;
             }
         }
     }
@@ -3433,22 +3539,22 @@ float CNavMesh::GetPathCost(int startIdx, int goalIdx, int seed)
         && result.status != NAV_SEARCH_ALLOC_FAILURE
         && result.status != NAV_SEARCH_EXPANSION_LIMIT)
     {
-        int slot = -1;
+        int slot = costBase;
         unsigned int oldestSeq = 0xFFFFFFFFu;
-        for (int i = 0; i < 256; i++)
+        for (int way = 0; way < 4; way++)
         {
-            if (m_costCache[i].stamp != m_costStamp)
+            int idx = costBase + way;
+            if (m_costCache[idx].stamp != m_costStamp)
             {
-                slot = i;
+                slot = idx;
                 break;
             }
-            if (m_costCache[i].seq < oldestSeq)
+            if (m_costCache[idx].seq < oldestSeq)
             {
-                oldestSeq = m_costCache[i].seq;
-                slot = i;
+                oldestSeq = m_costCache[idx].seq;
+                slot = idx;
             }
         }
-        if (slot < 0) slot = 0;
         m_costCache[slot].from = startIdx;
         m_costCache[slot].to = goalIdx;
         m_costCache[slot].cost = result.status == NAV_SEARCH_OK ? result.cost : -1.0f;
@@ -3532,11 +3638,11 @@ int CNavMesh::FindClosestReachableAreaWithContext(int startIdx, const Vector &de
             for (int yy = y0; yy <= y1; yy++)
             {
                 if (yy < 0 || yy >= m_gridH) continue;
-                for (int xx = x0; xx <= x1; xx++)
+                const bool midRow = (ring > 0 && yy != y0 && yy != y1);
+                const int xStep = midRow ? ((x1 > x0) ? (x1 - x0) : 1) : 1;
+                for (int xx = x0; xx <= x1; xx += xStep)
                 {
                     if (xx < 0 || xx >= m_gridW) continue;
-                    if (ring > 0 && xx != x0 && xx != x1 && yy != y0 && yy != y1)
-                        continue;
                     const int cell = yy * m_gridW + xx;
                     for (int k = m_gridStart[cell]; k < m_gridStart[cell + 1]; k++)
                     {

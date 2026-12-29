@@ -242,6 +242,8 @@ void CBotRoster::UpdateBodyGracePlayers(bool countTime)
     for (int i = 1; i <= 64; i++)
     {
         BodyGracePlayerState &state = s_bodyGracePlayer[i];
+        if (!state.owned && state.userId == 0 && state.cooldownRemaining <= 0.0f)
+            continue;
         edict_t *edict = i <= gpGlobals->maxClients
                        ? engine->PEntityOfEntIndex(i) : 0;
         IPlayerInfo *info = (edict && !edict->IsFree())

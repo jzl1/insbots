@@ -64,6 +64,8 @@ struct SniperObjectiveCache
     Vector homeSnapshot[3];
     bool friendlyOwned;
     float readyFallbackAt;
+    Vector targets[8];
+    int targetCount;
     SniperPendingCandidate pending[INSBOT_SNIPER_PENDING];
     SniperPerch best[INSBOT_SNIPER_BEST];
 };
@@ -99,7 +101,7 @@ struct CoverPoint {
     unsigned char crouchMask[COVER_SECTORS]; // crouch-eye occlusion per sector
     int           tier;          // CoverTier value at load time
     unsigned char isLowOnly;     // 1 if protection only below crouch height (crates/sandbags)
-    short         areaIdx;       // owning nav area
+    int           areaIdx;       // owning nav area
 };
 
 // Bin the bearing from `from` to `to` into the sector whose sampled ray is
@@ -259,6 +261,7 @@ public:
 
 private:
     friend class CBotRoster;
+    void ResetDefaults();
     void ClearSniperPerchState();
     // join logic
     float  m_nextJoinCmdTime;
@@ -288,8 +291,7 @@ private:
 
     BotState m_state;
 
-    // navigation
-    int    m_path[INSBOT_MAX_PATH];
+    // navigation (m_path/m_pathSuffixDist live at tail of CInsBot for cache locality)
     int    m_pathLen;
     int    m_pathCursor;
     unsigned int m_pathSerial;
@@ -354,6 +356,9 @@ private:
     float  m_vehicleDeflectUntil; // hold expiry for the current deflection
     float  m_vehicleDeflectYaw;   // committed world heading for this hold
     float  m_vehicleLastProbe;    // next time the forward vehicle probe may run
+    float  m_vehicleBaseYaw;      // waypoint moveYaw when the vehicle episode began
+    float  m_vehicleBaseTime;     // last probe time in the current vehicle episode
+    float  m_vehicleLastYaw;      // last deflected yaw in the vehicle episode
 
     // combat
     int    m_enemyIndex;       // entity index of current enemy, 0 = none
@@ -523,6 +528,39 @@ private:
     mutable int    m_areaCache;
     mutable Vector m_areaCachePos;
     mutable float  m_areaCacheTime;
+    mutable bool   m_areaCacheValid;
+    // Per-bot cooldown/probe caches (replacing cross-map file-scope statics).
+    float  m_nextGiveAmmo;
+    float  m_nextGiveAmmoRpg;
+    int    m_adsPhase;
+    bool   m_adsLastWant;
+    bool   m_adsInit;
+    float  m_adsNextRetry;
+    float  m_adsLastStep;
+    float  m_nextWaterCheck;
+    bool   m_inWaterCache;
+    mutable float m_nextLowCeilingCheck;
+    mutable float m_lowCeilingYaw;
+    mutable bool  m_lowCeilingCache;
+    float  m_nextDoorwayHullCheck;
+    bool   m_doorwayHullCache;
+    float  m_nextSquadCoverPick;
+    Vector m_squadCoverSpot;
+    bool   m_haveSquadCoverSpot;
+    int    m_ownedCoverIdx;
+    float  m_crowdGraceCacheTime;
+    unsigned int m_crowdGraceCacheSerial;
+    int    m_crowdGraceCacheCursor;
+    bool   m_crowdGraceCacheTight;
+    bool   m_activeEdgeSourceTurn;
+    unsigned int m_activeEdgeSerial;
+    int    m_activeEdgeCursor;
+    bool   m_wepIsGrenadeOrMelee;
+    bool   m_wepIsRpg;
+    bool   m_wepIsM16M203;
+    bool   m_wepIsSniper;
+    bool   m_hasSniperLoadoutCache;
+    bool   m_hasSniperLoadoutValid;
     float  m_corridorAheadDist;  // distance from bot to the first narrow portal
     float  m_corridorScanTime;   // throttle for the corridor lookahead (~7 Hz)
     // elevation-drop ahead: the current waypoint sits notably below the
@@ -763,11 +801,12 @@ bool   m_chosenCoverIsLow;  // true if accepted cover is low-only (crate/sandbag
     // vehicle blocking test for stuck-link reporting (bot_path.cpp)
     bool  VehicleBlockingRoute(const Vector &pos, float moveYaw) const;
     bool  WorldClear(const Vector &a, const Vector &b) const; // world-only LOS between 2 points
+    bool  CanShootFromTo(const Vector &fromEye, const Vector &target) const;
     bool  CanShootMarker(const Vector &marker) const;         // covering-fire probe: eye->marker world trace
     bool  FindCover(const Vector &threat, Vector &out) const; // nearby spot hidden from threat
     bool  IsPositionExposed(const Vector &myPos, const Vector &threatPos) const;
 float EvaluateCover(const CoverPoint &cp, const Vector &threatPos) const;
-bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier);
+bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow = 0);
     void  ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd, float &side,
                              int &buttons); // shared nav/combat spacing + choke queue
     void  ApplyCrowdSteeringClassic(float moveYaw, float viewYaw, float &fwd,
@@ -777,6 +816,10 @@ bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier
     void  MoveToward(const Vector &dest, float &fwd, float &side, int &buttons, QAngle &view);
     void  Say(int ev);         // emit a radio callout (VoiceEvent) for this bot
     float Now() const;
+
+    // Large cold path arrays at tail so hot fields stay in first cache lines.
+    int    m_path[INSBOT_MAX_PATH];
+    float  m_pathSuffixDist[INSBOT_MAX_PATH];
 };
 
 // Cell size of the cover spatial index. Any size is CORRECT - the query
@@ -810,7 +853,15 @@ public:
         m_captureUpdateTime[0] = m_captureUpdateTime[1] = m_captureUpdateTime[2] = -999.0f;
         m_captureRefillTime[0] = m_captureRefillTime[1] = m_captureRefillTime[2] = 0.0f;
         m_captureTarget[0] = m_captureTarget[1] = m_captureTarget[2] = -1;
-        for (int i = 0; i < 10000; i++)
+        for (int i = 0; i < 65; i++)
+        {
+            m_edictToBot[i] = -1;
+            m_leaderInCoverCache[i] = false;
+            m_leaderInCoverTime[i] = -100.0f;
+            m_leaderDownNotifiedTime[i] = -100.0f;
+        }
+        m_nextSquadRosterCheck = 0.0f;
+        for (int i = 0; i < 1024; i++)
         {
             m_ladderQueues[i].ownerSlot = 0;
             m_ladderQueues[i].lastDirection = 0;
@@ -985,7 +1036,12 @@ float   *m_coverOwnedSince;
     float    m_captureUpdateTime[3];  // per-team throttle for target refresh (1s)
     float    m_captureRefillTime[3];  // per-team throttle for refilling slots (0.25s)
     int      m_captureTarget[3];      // per-team cached active capture objective
-    LadderQueueState m_ladderQueues[10000];
+    short    m_edictToBot[65];        // O(1) edict index -> m_bots[] slot (-1 = none)
+    float    m_nextSquadRosterCheck;  // throttled squad refill timer (reset on LevelInit)
+    bool     m_leaderInCoverCache[65];
+    float    m_leaderInCoverTime[65];
+    float    m_leaderDownNotifiedTime[65];
+    LadderQueueState m_ladderQueues[1024];
     SniperObjectiveCache m_sniperCache[3][INSBOT_SNIPER_OBJECTIVES];
     int      m_sniperCacheTeamCursor;
     int      m_sniperCacheObjCursor;
