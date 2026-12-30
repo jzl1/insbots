@@ -330,6 +330,7 @@ void CInsBot::ResetSpawnNoCollideNavigation(const Vector &pos)
     m_doorYieldUntil = 0.0f;
     m_doorYieldSlot = 0;
     m_chokeProgressTime = 0.0f;
+    m_chokeLastTick = 0.0f;
     m_chokeBackoffUntil = 0.0f;
     m_blocked = false;
     m_chokeBackedOut = false;
@@ -730,6 +731,7 @@ bool CInsBot::BeginBodyNoCollide(const Vector &pos, const Vector &target,
     m_bodyNoCollideElapsed = 0.0f;
     m_bodyNoCollideDuration = duration;
     m_bodyNoCollideTarget = target;
+    m_bodyNoCollideStartPos = pos;
     float dx = target.x - pos.x, dy = target.y - pos.y;
     float dz = ladderRecovery ? target.z - pos.z : 0.0f;
     m_bodyNoCollideBestDist = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -890,6 +892,7 @@ void CInsBot::CompleteBodyNoCollideTeleport(const char *source)
     m_bodyNoCollideAbandoned = false;
     m_bodyNoCollideLastFailure = -1;
     m_bodyNoCollideNoSafeFailures = 0;
+    m_bodyNoCollideStartPos = Vector(0, 0, 0);
     m_haveRescueLink = false;
 }
 
@@ -913,6 +916,7 @@ void CInsBot::ResetBodyNoCollideRecovery()
     m_bodyNoCollideAbandoned = false;
     m_bodyNoCollideLastFailure = -1;
     m_bodyNoCollideNoSafeFailures = 0;
+    m_bodyNoCollideStartPos = Vector(0, 0, 0);
 }
 
 void CInsBot::AbandonStuckObjective(const Vector &pos, float now)
@@ -952,9 +956,30 @@ void CInsBot::AbandonStuckObjective(const Vector &pos, float now)
            m_name, goalLabel, abandonedGoal, hadCover ? ", cover" : "", pos.x, pos.y, pos.z);
 }
 
-bool CInsBot::UpdateBodyNoCollide(const Vector &pos, float now)
+bool CInsBot::UpdateBodyNoCollide(const Vector &pos, float now, bool wantsToMove)
 {
     if (!m_bodyNoCollideActive && !m_bodyNoCollideEscalating) return false;
+
+    bool hullOverlaps = SpawnHullOverlapsPlayer(pos);
+    if (BodyNoCollideShouldCancelOnStop(wantsToMove, m_bodyNoCollideLadder,
+                                        m_spawnNoCollideExpired, hullOverlaps))
+    {
+        ResetBodyNoCollideRecovery();
+        m_stuckSince = 0.0f;
+        m_stuckStage = 0;
+        m_haveRescueLink = false;
+        m_chokeProgressTime = 0.0f;
+        m_chokeLastTick = 0.0f;
+        m_blocked = false;
+        m_chokeBackedOut = false;
+        m_chokeBackoffUntil = 0.0f;
+        return false;
+    }
+    if (BodyNoCollideShouldPauseOnStop(wantsToMove, m_bodyNoCollideLadder,
+                                       m_spawnNoCollideExpired, hullOverlaps))
+    {
+        return false;
+    }
 
     float activeDt = gpGlobals ? gpGlobals->interval_per_tick : 0.015f;
     if (activeDt < 0.0f) activeDt = 0.0f;
@@ -1007,6 +1032,7 @@ bool CInsBot::UpdateBodyNoCollide(const Vector &pos, float now)
             float rdx = m_bodyNoCollideTarget.x - pos.x;
             float rdy = m_bodyNoCollideTarget.y - pos.y;
             m_bodyNoCollideBestDist = sqrtf(rdx * rdx + rdy * rdy);
+            m_bodyNoCollideStartPos = pos;
             m_bodyNoCollideRebasePending = false;
             m_bodyNoCollideLastFailure = -1;
             m_bodyNoCollideNoSafeFailures = 0;
@@ -1021,7 +1047,13 @@ bool CInsBot::UpdateBodyNoCollide(const Vector &pos, float now)
     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
     float progress = insbot_stuck_dist.GetFloat();
     if (progress < 1.0f) progress = 1.0f;
-    if (dist <= 4.0f || dist < m_bodyNoCollideBestDist - progress)
+    float sdx = pos.x - m_bodyNoCollideStartPos.x;
+    float sdy = pos.y - m_bodyNoCollideStartPos.y;
+    float sdz = m_bodyNoCollideLadder ? pos.z - m_bodyNoCollideStartPos.z : 0.0f;
+    float movedFromStart = sqrtf(sdx * sdx + sdy * sdy + sdz * sdz);
+    bool escapedPhysically = BodyNoCollideEscaped(movedFromStart, m_bodyNoCollideLadder,
+                                                  m_spawnNoCollideExpired, hullOverlaps);
+    if (dist <= 4.0f || dist < m_bodyNoCollideBestDist - progress || escapedPhysically)
     {
         bool wasLadderRecovery = m_bodyNoCollideLadder;
         EndBodyNoCollide(true);
@@ -1032,11 +1064,13 @@ bool CInsBot::UpdateBodyNoCollide(const Vector &pos, float now)
         m_bodyNoCollideAbandonRemaining = 0.0f;
         m_bodyNoCollideRebasePending = false;
         m_bodyNoCollideBestDist = dist;
+        m_bodyNoCollideStartPos = Vector(0, 0, 0);
         m_stuckSince = 0.0f;
         m_stuckStage = 0;
         m_haveRescueLink = false;
         m_chokeProgressPos = pos;
         m_chokeProgressTime = now;
+        m_chokeLastTick = 0.0f;
         m_blocked = false;
         m_chokeBackedOut = false;
         m_chokeBackoffUntil = 0.0f;
@@ -1083,6 +1117,7 @@ bool CInsBot::UpdateBodyNoCollide(const Vector &pos, float now)
         m_haveRescueLink = false;
         m_chokeProgressPos = pos;
         m_chokeProgressTime = now;
+        m_chokeLastTick = 0.0f;
         m_blocked = false;
         m_chokeBackedOut = false;
         m_chokeBackoffUntil = 0.0f;
@@ -1095,6 +1130,26 @@ bool CInsBot::UpdateBodyNoCollide(const Vector &pos, float now)
         AbandonStuckObjective(pos, now);
 
     if (!m_bodyNoCollideEscalating || now < m_bodyNoCollideNextRetry) return false;
+    int tmpBlocker = 0;
+    bool blockerNow = (!m_bodyNoCollideLadder && !m_spawnNoCollideExpired)
+                    ? FindBodyBlocker(pos, m_bodyNoCollideTarget, tmpBlocker)
+                    : true;
+    int selfClient = (m_edict && engine) ? engine->IndexOfEdict(m_edict) : 0;
+    float curSpeed = (selfClient >= 1 && selfClient < 66) ? s_hearSpeed[selfClient] : 0.0f;
+    if (BodyNoCollideBlockerCleared(m_bodyNoCollideLadder, m_spawnNoCollideExpired,
+                                    hullOverlaps, blockerNow, movedFromStart, curSpeed))
+    {
+        ResetBodyNoCollideRecovery();
+        m_stuckSince = 0.0f;
+        m_stuckStage = 0;
+        m_haveRescueLink = false;
+        m_chokeProgressTime = 0.0f;
+        m_chokeLastTick = 0.0f;
+        m_blocked = false;
+        m_chokeBackedOut = false;
+        m_chokeBackoffUntil = 0.0f;
+        return false;
+    }
     int failureReason = TELEPORT_OK;
     bool teleported = TeleportUnstuck(pos, now, m_bodyNoCollideDoorway,
                                       &failureReason,

@@ -353,7 +353,8 @@ void CInsBot::ThinkDeadReset(float now)
     m_hearUntil = 0; m_nextHearTime = 0;   // stop investigating footsteps when dead
     m_doorYieldUntil = 0;   // leave the door queue
     m_doorYieldSlot = 0;
-    m_chokeProgressTime = 0; m_chokeBackoffUntil = 0;
+    m_chokeProgressTime = 0; m_chokeLastTick = 0.0f; m_chokeBackoffUntil = 0;
+    m_navDestAnchor = Vector(0, 0, 0);
     m_blocked = false; m_chokeBackedOut = false;
     m_followSpeed = 0.0f; m_passSide = 0.0f; m_passUntil = 0.0f;
     m_queueLeaderSlot = 0; m_queueWaitSince = 0.0f; m_queueBreakUntil = 0.0f;
@@ -641,7 +642,8 @@ void CInsBot::ThinkAlive()
         m_hearUntil = 0; m_nextHearTime = 0; m_hearTarget = Vector(0, 0, 0);
         m_doorYieldUntil = 0;   // leave the door queue
         m_doorYieldSlot = 0;
-        m_chokeProgressTime = 0; m_chokeBackoffUntil = 0;
+        m_chokeProgressTime = 0; m_chokeLastTick = 0.0f; m_chokeBackoffUntil = 0;
+    m_navDestAnchor = Vector(0, 0, 0);
         m_blocked = false; m_chokeBackedOut = false;
         m_followSpeed = 0.0f; m_passSide = 0.0f; m_passUntil = 0.0f;
         m_queueLeaderSlot = 0; m_queueWaitSince = 0.0f; m_queueBreakUntil = 0.0f;
@@ -2764,13 +2766,26 @@ overwatch_done:
         && !(buttons & IN_DUCK))
         buttons |= INS_IN_SPRINT;
 
+    // Prevent W-keying into enemies with an empty gun. Applied BEFORE
+    // wantsToMove and stuck detection so an intentional reload/dry pause is
+    // never misclassified as a stuck bot pushing at full throttle.
+    bool isDry = (GetClipRemaining() <= 0);
+    bool reloadHoldMove = !m_traversingLadder && !m_haveCover
+        && ((engaging && (m_reloadUntil > now || m_rpgReloading))
+            || (isDry && m_enemyIndex && !m_onSidearm));
+    if (reloadHoldMove)
+    {
+        if (fwd > 0) fwd = 0.0f;
+        side = 0.0f;
+    }
+
     // ---------------- stuck detection & recovery ----------------
     // Progress-based: a bot is "stuck" if it is trying to move but not getting
     // closer to its destination - this catches bots that oscillate or circle
     // (which raw-distance checks miss) as well as bots pinned against geometry.
     bool wantsToMove = (fwd > 10.0f || fwd < -10.0f || side > 10.0f || side < -10.0f);
     float unstuckYaw = m_haveLastNavMoveYaw ? m_lastNavMoveYaw : m_headingYaw;   // jiggle axis: path direction when available
-    if (UpdateBodyNoCollide(pos, now))
+    if (UpdateBodyNoCollide(pos, now, wantsToMove))
     {
         m_pendingFwd = 0.0f; m_pendingSide = 0.0f;
         m_pendingButtons = 0; m_pendingView = view; m_hasPending = true;
@@ -2781,11 +2796,11 @@ overwatch_done:
         && now >= m_stuckCheckTime)
     {
         bool progressed = false, noProgress = false;
-        float stuckDist = insbot_stuck_dist.GetFloat();   // inches that count as progress
-        if (inWater)
-        {
-            stuckDist *= 0.50f; // Scale stuck threshold in water to accommodate fluid drag
-        }
+        float cmdSpeed = sqrtf(fwd * fwd + side * side);
+        float stuckDist = StuckEffectiveDist(
+            insbot_stuck_dist.GetFloat(), inWater,
+            (buttons & IN_DUCK) != 0, m_wantAds,
+            cmdSpeed, insbot_move_speed.GetFloat());
         Vector sampleDelta = pos - m_stuckCheckPos;
         float physicallyMoved = sqrtf(sampleDelta.x * sampleDelta.x + sampleDelta.y * sampleDelta.y);
 
@@ -2867,7 +2882,8 @@ overwatch_done:
             if (m_navDestChanged)
             {
                 m_bestDist = dist;
-                if (physicallyMoved >= 16.0f)
+                m_navDestAnchor = m_navDest;
+                if (physicallyMoved >= stuckDist)
                 {
                     progressed = true;
                 }
@@ -2929,7 +2945,8 @@ overwatch_done:
             // nudge while stuck - but only after a real stretch of no progress
             // (one missed 0.5s window is normal walking, not stuck; wiggling on
             // it made bots jump-duck-spin in circles)
-            if (dur >= 0.6f && !m_traversingLadder && !HasBodyNoCollide())
+            if (dur >= 0.6f && !m_traversingLadder && !HasBodyNoCollide()
+                && physicallyMoved < stuckDist)
             {
                 m_unstuckUntil = now + 0.9f;
                 // Strafe AWAY from the nearest teammate so wedged packs spread
@@ -3151,7 +3168,7 @@ overwatch_done:
         if (m_pathLen > 0 && m_pathCursor < m_pathLen && m_hasMoveTarget)
             unstuckYaw = atan2f(m_moveTarget.y - pos.y, m_moveTarget.x - pos.x)
                        * (180.0f / 3.14159265f);
-        float along = insbot_move_speed.GetFloat() * 0.20f;
+        float along = insbot_move_speed.GetFloat() * 0.40f;
         // Only strafe into a side that is actually open and unoccupied;
         // jiggling into a wall or another wedged bot just boxes the pack
         // in tighter.
@@ -3188,10 +3205,9 @@ overwatch_done:
         if (!m_aimingAtEnemy) view.y = recoveryViewYaw;
     }
 
-    // Prevent W-keying into enemies with an empty gun
-    bool isDry = (GetClipRemaining() <= 0);
-    if (!m_traversingLadder && !m_haveCover
-        && ((engaging && (m_reloadUntil > now || m_rpgReloading)) || (isDry && m_enemyIndex && !m_onSidearm)))
+    // Re-apply the empty-gun/reload forward clamp after unstuck jiggle so
+    // recovery motion cannot push an empty bot forward into enemy fire.
+    if (reloadHoldMove)
     {
         if (fwd > 0) fwd = 0.0f;
         side = 0.0f;

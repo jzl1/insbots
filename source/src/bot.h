@@ -7,6 +7,7 @@
 #include "dlls/iplayerinfo.h"
 #include "vector.h"
 #include <math.h>   // atan2f/fmodf for the inline cover sector helpers below
+#include "stuck_recovery_math.h"
 
 struct ObjPoint;
 
@@ -531,6 +532,7 @@ private:
     float  m_unstuckSide;
     float  m_stuckSince;       // when the current continuous stuck began (0=not stuck)
     Vector m_navDest;          // the destination movement is currently aiming at
+    Vector m_navDestAnchor;    // m_navDest when m_bestDist was last baselined
     bool   m_haveNavDest;      // set this frame if a nav destination was chosen
     float  m_bestDist;         // closest 2D distance reached to m_navDest (progress)
     bool   m_navDestChanged;   // waypoint changed since the previous stuck sample
@@ -574,6 +576,7 @@ private:
     float  m_bodyNoCollideNextRetry;
     float  m_bodyNoCollideAbandonRemaining;
     Vector m_bodyNoCollideTarget;
+    Vector m_bodyNoCollideStartPos;
 #ifdef _LINUX
     unsigned long long m_bodyNoCollideParticipants;
 #else
@@ -621,6 +624,7 @@ private:
     int    m_doorYieldSlot;    // roster slot + 1 that began this door courtesy cycle; 0 = none
     Vector m_chokeProgressPos; // last progress sample while leading a narrow passage
     float  m_chokeProgressTime;
+    float  m_chokeLastTick;    // last curtime the doorway-leader tracker actively ran
     float  m_chokeBackoffUntil;// briefly reverse when the passage leader cannot advance
 
     // corridor streaming (v0.19.4): sticky lanes, committed passing, smooth
@@ -850,7 +854,7 @@ bool   m_chosenCoverIsLow;  // true if accepted cover is low-only (crate/sandbag
                              bool ladderRecovery = false,
                              int confirmedBlocker = 0);
     void  ExpandBodyNoCollideCohort(const Vector &pos);
-    bool  UpdateBodyNoCollide(const Vector &pos, float now);
+    bool  UpdateBodyNoCollide(const Vector &pos, float now, bool wantsToMove);
     void  EndBodyNoCollide(bool succeeded);
     void  CompleteBodyNoCollideTeleport(const char *source);
     void  ResetBodyNoCollideRecovery();
@@ -953,6 +957,7 @@ bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier
     int   UpdatePortalTransit(const Vector &pos, float viewYaw, float &fwd,
                               float &side, int &buttons);
     void  MoveToward(const Vector &dest, float &fwd, float &side, int &buttons, QAngle &view);
+    void  UpdateNavDestTracking(const Vector &pos, const Vector &target);
     void  Say(int ev);         // emit a radio callout (VoiceEvent) for this bot
     float Now() const;
 

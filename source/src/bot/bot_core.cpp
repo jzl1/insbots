@@ -80,6 +80,9 @@ void CInsBot::ResetDefaults()
     m_vehicleBaseTime = -1000.0f;
     m_crowdGraceCacheCursor = -1;
     m_activeEdgeCursor = -1;
+    m_navDestAnchor = Vector(0, 0, 0);
+    m_bodyNoCollideStartPos = Vector(0, 0, 0);
+    m_chokeLastTick = 0.0f;
 }
 
 CInsBot::CInsBot()

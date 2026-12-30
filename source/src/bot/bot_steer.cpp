@@ -1481,6 +1481,7 @@ int CInsBot::UpdatePortalTransit(const Vector &pos, float viewYaw,
                             * (180.0f / 3.14159265f),
                             viewYaw, insbot_move_speed.GetFloat() * 0.60f,
                             fwd, side);
+                        UpdateNavDestTracking(pos, target);
                         return PORTAL_TRANSIT_HOLD;
                     }
                 }
@@ -1525,6 +1526,7 @@ int CInsBot::UpdatePortalTransit(const Vector &pos, float viewYaw,
             buttons |= INS_IN_USE;
         if (seg.jumpEntry && distEntry < 72.0f)
             buttons |= IN_JUMP;
+        UpdateNavDestTracking(pos, target);
         return PORTAL_TRANSIT_HOLD;
     }
 
@@ -1536,6 +1538,7 @@ int CInsBot::UpdatePortalTransit(const Vector &pos, float viewYaw,
     m_queueLeaderSlot = 0;
     m_queueWaitSince = 0.0f;
     m_chokeProgressTime = 0.0f;
+    m_chokeLastTick = 0.0f;
     m_chokeBackoffUntil = 0.0f;
     m_blocked = false;
     m_chokeBackedOut = false;
@@ -2357,7 +2360,14 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
                                           insbot_avoid_vehicles.GetBool()))
         {
             if (SteerAroundVehicle(moveYaw, viewYaw, fwd, side, buttons))
+            {
+                m_chokeProgressTime = 0.0f;
+                m_chokeLastTick = 0.0f;
+                m_chokeBackoffUntil = 0.0f;
+                m_blocked = false;
+                m_chokeBackedOut = false;
                 return;
+            }
         }
     }
 
@@ -2374,7 +2384,14 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
     // edge ahead, preserve the normal path steering instead of letting the
     // legacy queue stop the column before the mouth.
     if (m_crowdTransitGraceActive)
+    {
+        m_chokeProgressTime = 0.0f;
+        m_chokeLastTick = 0.0f;
+        m_chokeBackoffUntil = 0.0f;
+        m_blocked = false;
+        m_chokeBackedOut = false;
         return;
+    }
     bool physicalPassage = false;
     if (m_pathLen > 0 && m_pathCursor > 0 && m_pathCursor < m_pathLen)
         physicalPassage = SourceTurnForEdge(m_path[m_pathCursor - 1],
@@ -2399,6 +2416,9 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
         m_queueLeaderSlot = 0;
         m_queueWaitSince = 0.0f;
         m_queueBreakUntil = 0.0f;
+        m_chokeProgressTime = 0.0f;
+        m_chokeLastTick = 0.0f;
+        m_chokeBackoffUntil = 0.0f;
         m_blocked = false;
         m_chokeBackedOut = false;
         ApplyCrowdSteeringClassic(moveYaw, viewYaw, fwd, side, buttons);
@@ -2417,6 +2437,7 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
         m_queueWaitSince = 0.0f;
         m_queueBreakUntil = 0.0f;
         m_chokeProgressTime = 0.0f;
+        m_chokeLastTick = 0.0f;
         m_chokeBackoffUntil = 0.0f;
         m_blocked = false;
         m_chokeBackedOut = false;
@@ -2514,6 +2535,7 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
         m_queueWaitSince = 0.0f;
         m_queueBreakUntil = 0.0f;
         m_chokeProgressTime = 0.0f;
+        m_chokeLastTick = 0.0f;
         m_chokeBackoffUntil = 0.0f;
         m_blocked = false;
         m_chokeBackedOut = false;
@@ -2833,6 +2855,7 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
         m_doorYieldSlot = predecessor + 1;
         m_doorYieldUntil = now + 0.35f;
         m_chokeProgressTime = 0.0f;
+        m_chokeLastTick = 0.0f;
         m_chokeBackoffUntil = 0.0f;
         m_dropHoldSince = 0.0f;
         m_blocked = false;
@@ -3044,16 +3067,30 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
         if (doorInWay)
         {
             // Leader at a choke: lane-aligned progress check. Back out once per
-            // stall, then hold-creep until the block clears or the stuck system
-            // reroutes. Only the leader ever reverses, so the whole column can
-            // never chain-back out of a doorway.
-            float progress = 0.0f;
+            // stall, then press forward until the block clears or the stuck
+            // system reroutes. Only the leader ever reverses, so the whole
+            // column can never chain-back out of a doorway.
+            // Re-anchor if the doorway-leader loop stopped running (e.g. bot
+            // stopped to fight, held cover/objective, or threw a grenade) so a
+            // stale timestamp can never fire an instant teleport on resume.
+            if (ChokeProgressIsStale(m_chokeProgressTime, m_chokeLastTick, now))
+            {
+                m_chokeProgressPos = pos;
+                m_chokeProgressTime = now;
+                m_blocked = false;
+                m_chokeBackedOut = false;
+                m_chokeBackoffUntil = 0.0f;
+            }
+            m_chokeLastTick = now;
+
+            bool madeProgress = false;
             if (m_chokeProgressTime > 0.0f)
             {
                 Vector d = pos - m_chokeProgressPos;
-                progress = d.x * laneFwd.x + d.y * laneFwd.y;
+                madeProgress = ChokeProgressMade(d.x, d.y, laneFwd.x, laneFwd.y,
+                                                 now < m_chokeBackoffUntil);
             }
-            if (progress >= 16.0f)
+            if (madeProgress)
             {
                 m_chokeProgressPos = pos;
                 m_chokeProgressTime = now;
@@ -3099,6 +3136,7 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
                     if (transferred)
                     {
                         m_chokeProgressTime = 0.0f;
+                        m_chokeLastTick = 0.0f;
                         m_chokeBackoffUntil = 0.0f;
                         m_chokeBackedOut = false;
                         m_blocked = false;
@@ -3117,6 +3155,7 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
         else
         {
             m_chokeProgressTime = 0.0f;
+            m_chokeLastTick = 0.0f;
             m_chokeBackoffUntil = 0.0f;
             m_blocked = false;
             m_chokeBackedOut = false;
@@ -3233,17 +3272,41 @@ void CInsBot::ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd,
     }
     else if (m_blocked && doorInWay)
     {
-        // Stall persists after the single backout: hold a slow forward creep so
-        // the column keeps gentle pressure (and the stuck system can still see
-        // a lack of real progress and reroute if this is a dead link).
+        // Stall persists after the single backout: press forward briskly enough
+        // that an unobstructed bot that backed ~80u out of the mouth can clear
+        // m_chokeProgressPos + 16u before teleportDelay expires, while a truly
+        // wedged bot still makes zero physical progress.
         MoveAtWorldYaw(moveYaw, viewYaw,
-                       insbot_move_speed.GetFloat() * 0.15f, fwd, side);
+                       insbot_move_speed.GetFloat() * 0.35f, fwd, side);
     }
 
     if (now >= m_chokeBackoffUntil && m_lowObstacleCached)
         buttons |= IN_JUMP;
     if (suppressDropJump)
         buttons &= ~IN_JUMP;
+}
+
+// Register the IMMEDIATE target (waypoint) for progress-based stuck
+// detection. Comparing against m_navDestAnchor (the target position where
+// m_bestDist was baselined) instead of last tick's m_navDest ensures slowly
+// moving targets (squad leaders, chased enemies) that drift < 24u per tick
+// still trigger a re-baseline once their cumulative drift exceeds 24u.
+void CInsBot::UpdateNavDestTracking(const Vector &pos, const Vector &target)
+{
+    bool uninitialized = (m_bestDist > 1e30f);
+    if (NavDestAnchorNeedsRebaseline(target.x, target.y, target.z,
+                                     m_navDestAnchor.x, m_navDestAnchor.y, m_navDestAnchor.z,
+                                     m_traversingLadder, m_bestDist, 24.0f))
+    {
+        float ndx = target.x - pos.x, ndy = target.y - pos.y;
+        float ndz = m_traversingLadder ? target.z - pos.z : 0.0f;
+        m_bestDist = sqrtf(ndx * ndx + ndy * ndy + ndz * ndz);
+        m_navDestAnchor = target;
+        if (!uninitialized)
+            m_navDestChanged = true;
+    }
+    m_navDest = target;
+    m_haveNavDest = true;
 }
 
 // move toward a world point: nav path if a mesh exists, else roam-steer,
@@ -3605,23 +3668,8 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
     // Register the IMMEDIATE target (waypoint) for progress-based stuck
     // detection. The bot heads straight at this, so approaching it is monotonic
     // and a nav detour (advancing through waypoints) reads as progress, not
-    // "stuck". Baseline resets whenever the waypoint changes.
-    // reset the progress baseline whenever the waypoint meaningfully changes.
-    // (was 100u - but consecutive waypoints in dense nav are CLOSER than that,
-    // so the baseline never reset and bots read as falsely "stuck" while
-    // walking fine, thrashing the unstuck wiggle in circles)
-    Vector dd = immTarget - m_navDest;
-    float targetChangeSq = dd.x * dd.x + dd.y * dd.y;
-    if (m_traversingLadder) targetChangeSq += dd.z * dd.z;
-    if (targetChangeSq > 24.0f * 24.0f)
-    {
-        float ndx = immTarget.x - pos.x, ndy = immTarget.y - pos.y;
-        float ndz = m_traversingLadder ? immTarget.z - pos.z : 0.0f;
-        m_bestDist = sqrtf(ndx * ndx + ndy * ndy + ndz * ndz);
-        m_navDestChanged = true;
-    }
-    m_navDest = immTarget;
-    m_haveNavDest = true;
+    // "stuck". Baseline resets whenever the target drifts > 24u from its anchor.
+    UpdateNavDestTracking(pos, immTarget);
     if (!m_traversingLadder)
     {
         bool collisionGrace = HasBodyNoCollide() || m_spawnNoCollideActive
