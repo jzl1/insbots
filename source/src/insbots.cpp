@@ -241,6 +241,8 @@ CfgVar insbot_draw_path("draw_path", "0", "also draw nav paths (green)");
 CfgVar insbot_draw_team("draw_team", "1", "reference team for objective colors: green=friendly, grey=neutral, red=hostile");
 CfgVar insbot_objectives("objectives", "1", "push toward + hold objectives (0=just roam)");
 CfgVar insbot_lose_time("lose_time", "1.2", "seconds tracking an enemy after losing sight");
+CfgVar insbot_engage_facing_dist("engage_facing_dist", "280", "max XY move distance (units) to keep facing the last engagement direction while strafing/backing (0=off)");
+CfgVar insbot_engage_facing_time("engage_facing_time", "3.0", "seconds after an in-range engagement to keep facing the last engagement point during short side/back moves (0=off)");
 CfgVar insbot_teamsight("teamsight", "1", "bots share enemy sightings (radio)");
 CfgVar insbot_teamwork("teamwork", "1", "spread across objectives + support teammates");
 CfgVar insbot_intel_time("intel_time", "8", "seconds a shared sighting stays actionable");

@@ -35,6 +35,7 @@
 #include "fire_control_math.h"
 #include "sniper_overwatch.h"
 #include "tactical_geometry_math.h"
+#include "engage_facing_math.h"
 #include "dm_compat.h"
 
 extern IVEngineServer       *engine;
@@ -96,6 +97,8 @@ extern CfgVar insbot_draw;
 extern CfgVar insbot_draw_path;
 extern CfgVar insbot_objectives;
 extern CfgVar insbot_lose_time;
+extern CfgVar insbot_engage_facing_dist;
+extern CfgVar insbot_engage_facing_time;
 extern CfgVar insbot_draw_team;
 extern CfgVar insbot_join_timeout;
 extern CfgVar insbot_teamsight;
@@ -301,6 +304,15 @@ void CInsBot::ThinkDeadReset(float now)
     m_enemyIndex = 0;
     m_aimingAtEnemy = false;
     m_hasEnemyLastAimPos = false;
+    m_lastEngagePos = Vector(0, 0, 0);
+    m_lastEngageTime = 0.0f;
+    m_hasLastEngage = false;
+    m_engageViewLock = false;
+    m_engagePointLock = false;
+    m_engagePointLockPos = Vector(0, 0, 0);
+    m_engageHoldingView = false;
+    m_lastMoveWorldYaw = 0.0f;
+    m_lastMoveWorldYawValid = false;
     m_vehicleEnemyIndex = 0;
     m_vehicleLastSeen = 0.0f;
     // A steering episode must not survive into the next life.
@@ -586,6 +598,10 @@ void CInsBot::ThinkAlive()
     // request, which would latch the sights up and re-pulse forever.
     m_wantAds = false;
     m_aimingAtEnemy = false;
+    m_engageViewLock = false;
+    m_engagePointLock = false;
+    m_engageHoldingView = false;
+    m_lastMoveWorldYawValid = false;
 
     if (m_info->IsDead())
     {
@@ -646,6 +662,9 @@ void CInsBot::ThinkAlive()
         m_m203ActionNextPulse = 0.0f; m_m203FiredShot = false;
         ClearSniperPerchState();
         ClearFlankState();
+        m_lastEngagePos = Vector(0, 0, 0);
+        m_lastEngageTime = 0.0f;
+        m_hasLastEngage = false;
         m_sniperRelocateTime = 0.0f;
         m_compromisedPerchPos = Vector(0, 0, 0); m_compromisedPerchUntil = 0.0f;
         m_hearUntil = 0; m_nextHearTime = 0; m_hearTarget = Vector(0, 0, 0);
@@ -818,6 +837,8 @@ void CInsBot::ThinkAlive()
     QAngle view = m_curAngles;
     float fwd = 0, side = 0;
     int buttons = 0;
+    bool earlyAntiboxPending = false;
+    Vector earlyAntiboxTarget(0, 0, 0);
 
     // ---- Fix D: leader anti-boxing — EARLY, before all other movement ----
     // Get out of the leader's way outranks stuck recovery, objective push,
@@ -877,20 +898,40 @@ void CInsBot::ThinkAlive()
                     {
                         if (insbot_debug.GetBool()) BotDbg("[insbots] %s antibox SIDESTEP triggered", m_name);
                         m_sidestepActive = true;
-                        // Face the leader while stepping aside; keep whatever aim
-                        // the combat block already set this tick if engaged.
-                        if (!m_enemyIndex)
+                        // If actively fighting (infantry, vehicle, or covering fire),
+                        // defer the sidestep until right after the combat aim/fire
+                        // block sets view and m_aimingAtEnemy so we keep aiming and
+                        // shooting while stepping aside. Otherwise sidestep now while
+                        // preserving recent engagement facing (or facing the leader).
+                        if (m_enemyIndex || m_suppressFire || m_vehicleEnemyIndex)
                         {
-                            view.y = fmodf(atan2f(toBot.y, toBot.x) * (180.0f / 3.14159265f) + 360.0f, 360.0f);
-                            view.x = 0.0f;
+                            earlyAntiboxPending = true;
+                            earlyAntiboxTarget = sidestepTarget;
                         }
-                        MoveToward(sidestepTarget, fwd, side, buttons, view);
-                        m_haveNavDest = false;
-                        m_pendingFwd = fwd; m_pendingSide = side;
-                        m_pendingButtons = buttons; m_pendingView = view;
-                        m_hasPending = true;
-                        RunMove(fwd, side, buttons, view);
-                        return;
+                        else
+                        {
+                            bool recentEngage = (engage_facing::DecideMoveFacingMode(
+                                false, false, false, false, m_hasLastEngage,
+                                now, m_lastEngageTime,
+                                insbot_engage_facing_time.GetFloat(),
+                                70.0f, insbot_engage_facing_dist.GetFloat())
+                                == engage_facing::FACING_LOCK_POINT);
+                            if (!recentEngage)
+                            {
+                                view.y = fmodf(atan2f(toBot.y, toBot.x) * (180.0f / 3.14159265f) + 360.0f, 360.0f);
+                                view.x = 0.0f;
+                            }
+                            m_engageViewLock = true;
+                            MoveToward(sidestepTarget, fwd, side, buttons, view);
+                            m_engageViewLock = false;
+                            m_curAngles = view;
+                            m_haveNavDest = false;
+                            m_pendingFwd = fwd; m_pendingSide = side;
+                            m_pendingButtons = buttons; m_pendingView = view;
+                            m_hasPending = true;
+                            RunMove(fwd, side, buttons, view);
+                            return;
+                        }
                     }
                     else
                     {
@@ -1028,6 +1069,9 @@ void CInsBot::ThinkAlive()
             Vector vehTarget = vehLos ? liveTarget
                                       : (m_vehicleLastPos
                                          + Vector(0, 0, INS_VEHICLE_AIM_HEIGHT));
+            m_lastEngagePos = vehTarget;
+            m_lastEngageTime = now;
+            m_hasLastEngage = true;
 
             Vector dv = vehTarget - eye;
             float vhyp = sqrtf(dv.x * dv.x + dv.y * dv.y);
@@ -1103,9 +1147,14 @@ void CInsBot::ThinkAlive()
                 buttons |= IN_ATTACK;
             }
 
-            m_pendingFwd = 0.0f; m_pendingSide = 0.0f;
+            if (earlyAntiboxPending)
+            {
+                MoveToward(earlyAntiboxTarget, fwd, side, buttons, view);
+                m_haveNavDest = false;
+            }
+            m_pendingFwd = fwd; m_pendingSide = side;
             m_pendingButtons = buttons; m_pendingView = view; m_hasPending = true;
-            RunMove(0.0f, 0.0f, buttons, view);
+            RunMove(fwd, side, buttons, view);
             return;
             }
         }
@@ -1260,6 +1309,9 @@ void CInsBot::ThinkAlive()
         if (allowAim)
         {
             m_aimingAtEnemy = true;
+            m_lastEngagePos = target;
+            m_lastEngageTime = now;
+            m_hasLastEngage = true;
             // aim error refresh
             if (now >= m_nextAimErrTime)
             {
@@ -1859,6 +1911,11 @@ void CInsBot::ThinkAlive()
                 else
                 { fwd = 0; side = 0; }
             }
+            else if (earlyAntiboxPending)
+            {
+                MoveToward(earlyAntiboxTarget, fwd, side, buttons, view);
+                m_haveNavDest = false;
+            }
             else if (vulnerable)
             {
                 // Dead bots can't capture: hurt/reloading committed bots still
@@ -2196,6 +2253,14 @@ void CInsBot::ThinkAlive()
             else
             { fwd = 0; side = 0; }
             investigating = true; // Skip normal goal roaming when goto override is active
+        }
+        else if (earlyAntiboxPending)
+        {
+            m_engageViewLock = true;
+            MoveToward(earlyAntiboxTarget, fwd, side, buttons, view);
+            m_engageViewLock = false;
+            m_haveNavDest = false;
+            investigating = true;
         }
         else if (!IsSquadFollower()
                  && !(captureCommitted && insbot_capture_focus.GetBool())
@@ -2888,7 +2953,11 @@ overwatch_done:
     bool moving = (fwd > 50.0f || fwd < -50.0f || side > 50.0f || side < -50.0f);
     if (moving && !m_traversingLadder && now >= m_nextUseTime)
     {
-        if (DoorAhead(view.y))
+        bool doorBlocked = DoorAhead(view.y)
+            || (m_lastMoveWorldYawValid
+                && engage_facing::ShouldCheckMoveDoorYaw(m_engageHoldingView, m_lastMoveWorldYaw, view.y)
+                && DoorAhead(m_lastMoveWorldYaw));
+        if (doorBlocked)
         {
             buttons |= INS_IN_USE;
             m_nextUseTime = now + 0.8f;   // let it swing; re-press if still shut

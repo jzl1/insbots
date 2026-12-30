@@ -74,6 +74,15 @@ void CInsBot::ResetDefaults()
     m_flankStageDone = false;
     m_flankRouteBiasActive = false;
     m_flankBiasSide = 0.0f;
+    m_lastEngagePos = Vector(0, 0, 0);
+    m_lastEngageTime = 0.0f;
+    m_hasLastEngage = false;
+    m_engageViewLock = false;
+    m_engagePointLock = false;
+    m_engagePointLockPos = Vector(0, 0, 0);
+    m_engageHoldingView = false;
+    m_lastMoveWorldYaw = 0.0f;
+    m_lastMoveWorldYawValid = false;
     m_ownedCoverIdx = -1;
     m_nextExposedCheck = 0.0f;
     m_lastExposed = true;

@@ -525,6 +525,15 @@ private:
     float  m_fireStateEnd;     // burst/pause timer
     bool   m_firing;
     bool   m_aimingAtEnemy;    // true this frame only when combat actively aims at target
+    Vector m_lastEngagePos;    // last 3D world aim target from an in-range engagement
+    float  m_lastEngageTime;   // curtime of last active in-range aim tick
+    bool   m_hasLastEngage;    // true once m_lastEngagePos is populated this life
+    bool   m_engageViewLock;   // per-tick: preserve caller-supplied view during short sidestep
+    bool   m_engagePointLock;  // per-tick: smoothly track m_engagePointLockPos during short move
+    Vector m_engagePointLockPos;
+    bool   m_engageHoldingView;// set by MoveToward when engagement/tactical facing held view
+    float  m_lastMoveWorldYaw; // last movement world yaw computed by MoveToward
+    bool   m_lastMoveWorldYawValid;
     bool   m_ironsights;
     float  m_ironsightTime;
     bool   m_wantAds;          // ADS intent; the engine raises ironsights on a button-18 RELEASED edge

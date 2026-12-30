@@ -31,6 +31,7 @@
 #include "objective.h"
 #include "bot_internal.h"
 #include "vehicle_steer_math.h"
+#include "engage_facing_math.h"
 #include "dm_compat.h"
 #include "turret.h"     // g_Turrets vehicle index, IsDriveableClass
 #include "profile.h"    // INSPROF_VEHICLE bucket for the new probe
@@ -41,6 +42,9 @@ extern IEngineTrace         *enginetrace;
 extern IPlayerInfoManager   *playerinfomanager;
 extern CGlobalVars          *gpGlobals;
 extern CfgVar                insbot_move_speed;
+extern CfgVar                insbot_aim_speed;
+extern CfgVar                insbot_engage_facing_dist;
+extern CfgVar                insbot_engage_facing_time;
 extern CfgVar                insbot_avoid_vehicles;
 extern CfgVar                insbot_sprint;
 extern CfgVar                insbot_streaming;
@@ -3309,6 +3313,29 @@ void CInsBot::UpdateNavDestTracking(const Vector &pos, const Vector &target)
     m_haveNavDest = true;
 }
 
+static bool ApplyHoldFacingView(bool onLadderNow, bool traversingLadder,
+                                int ladderPhase, int &facingMode,
+                                bool &facingPointUpdated,
+                                const Vector &eye, const Vector &lookPt,
+                                float maxStepDeg, QAngle &view)
+{
+    if (onLadderNow || traversingLadder || ladderPhase != LADDER_PHASE_NONE)
+    {
+        facingMode = engage_facing::FACING_NONE;
+        return false;
+    }
+    if (facingMode == engage_facing::FACING_LOCK_POINT && !facingPointUpdated)
+    {
+        engage_facing::ComputeEngageFacingAngles(
+            eye.x, eye.y, eye.z,
+            lookPt.x, lookPt.y, lookPt.z,
+            view.y, view.x, maxStepDeg, engage_facing::kDefaultMaxPitchAbs,
+            view.y, view.x);
+        facingPointUpdated = true;
+    }
+    return facingMode != engage_facing::FACING_NONE;
+}
+
 // move toward a world point: nav path if a mesh exists, else roam-steer,
 // with automatic hopping over low obstacles.
 void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &buttons, QAngle &view)
@@ -3390,6 +3417,17 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
     m_havePortalSpan = false;   // AdvanceWaypoint re-populates it when a real portal exists
     Vector immTarget = dest;   // the point we're actually heading straight at now
     float moveYaw = atan2f(destDy, destDx) * (180.0f / 3.14159265f);
+    float destDistXY = sqrtf(destDistSq);
+    bool startOnLadder = m_traversingLadder || m_ladderPhase != LADDER_PHASE_NONE;
+    int facingMode = engage_facing::DecideMoveFacingMode(
+        m_aimingAtEnemy, startOnLadder, m_engageViewLock,
+        m_engagePointLock, m_hasLastEngage,
+        Now(), m_lastEngageTime, insbot_engage_facing_time.GetFloat(),
+        destDistXY, insbot_engage_facing_dist.GetFloat());
+    bool facingPointUpdated = false;
+    const Vector &facingLookPt = m_engagePointLock ? m_engagePointLockPos : m_lastEngagePos;
+    float facingMaxStep = insbot_aim_speed.GetFloat()
+                        * (gpGlobals ? gpGlobals->interval_per_tick : 0.015f);
 
     if (g_NavMesh.IsLoaded())
     {
@@ -3535,11 +3573,13 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
                     }
                 }
             }
-            if (!ladderMove && m_aimingAtEnemy)
+            bool holdFacing = ApplyHoldFacingView(
+                ladderMove, m_traversingLadder, m_ladderPhase,
+                facingMode, facingPointUpdated, EyePos(),
+                facingLookPt, facingMaxStep, view);
+            if (!ladderMove && holdFacing)
             {
-                float rel = mvYaw * (3.14159265f / 180.0f) - view.y * (3.14159265f / 180.0f);
-                fwd  = cosf(rel) * navSpeed;
-                side = -sinf(rel) * navSpeed;
+                MoveAtWorldYaw(mvYaw, view.y, navSpeed, fwd, side);
             }
             else if (!ladderMove)
             {
@@ -3636,18 +3676,29 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
             }
             else if (m_pathResult == BOT_PATH_NONE)
             {
-                m_headingYaw = atan2f(dest.y - pos.y, dest.x - pos.x) * (180.0f / 3.14159265f);
-                SteerRoam(fwd, side, buttons, view);
+                float mvYaw = atan2f(dest.y - pos.y, dest.x - pos.x) * (180.0f / 3.14159265f);
+                moveYaw = mvYaw;
+                if (ApplyHoldFacingView(false, m_traversingLadder, m_ladderPhase,
+                                        facingMode, facingPointUpdated, EyePos(),
+                                        facingLookPt, facingMaxStep, view))
+                {
+                    MoveAtWorldYaw(mvYaw, view.y, insbot_move_speed.GetFloat() * 0.6f, fwd, side);
+                }
+                else
+                {
+                    m_headingYaw = mvYaw;
+                    SteerRoam(fwd, side, buttons, view);
+                }
             }
             else
             {
                 float mvYaw = atan2f(dest.y - pos.y, dest.x - pos.x) * (180.0f / 3.14159265f);
                 moveYaw = mvYaw;
-                if (m_aimingAtEnemy)
+                if (ApplyHoldFacingView(false, m_traversingLadder, m_ladderPhase,
+                                        facingMode, facingPointUpdated, EyePos(),
+                                        facingLookPt, facingMaxStep, view))
                 {
-                    float rel = mvYaw * (3.14159265f / 180.0f) - view.y * (3.14159265f / 180.0f);
-                    fwd  = cosf(rel) * insbot_move_speed.GetFloat() * 0.6f;
-                    side = -sinf(rel) * insbot_move_speed.GetFloat() * 0.6f;
+                    MoveAtWorldYaw(mvYaw, view.y, insbot_move_speed.GetFloat() * 0.6f, fwd, side);
                 }
                 else
                 {
@@ -3660,9 +3711,20 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
     else
     {
         // no mesh: bias roam heading toward the destination, keep wall-avoidance
-        m_headingYaw = atan2f(dest.y - pos.y, dest.x - pos.x) * (180.0f / 3.14159265f);
-        SteerRoam(fwd, side, buttons, view);
-        moveYaw = view.y;
+        float mvYaw = atan2f(dest.y - pos.y, dest.x - pos.x) * (180.0f / 3.14159265f);
+        if (ApplyHoldFacingView(false, m_traversingLadder, m_ladderPhase,
+                                facingMode, facingPointUpdated, EyePos(),
+                                facingLookPt, facingMaxStep, view))
+        {
+            moveYaw = mvYaw;
+            MoveAtWorldYaw(mvYaw, view.y, insbot_move_speed.GetFloat(), fwd, side);
+        }
+        else
+        {
+            m_headingYaw = mvYaw;
+            SteerRoam(fwd, side, buttons, view);
+            moveYaw = view.y;
+        }
     }
 
     // Register the IMMEDIATE target (waypoint) for progress-based stuck
@@ -3700,7 +3762,13 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
         else
             ApplyCrowdSteering(moveYaw, view.y, fwd, side, buttons);
     }
-    if (m_crowdTransitGraceActive && !m_aimingAtEnemy
+    bool finalHoldFacing = (facingMode != engage_facing::FACING_NONE)
+                        && !m_traversingLadder
+                        && m_ladderPhase == LADDER_PHASE_NONE;
+    m_engageHoldingView = finalHoldFacing;
+    m_lastMoveWorldYaw = moveYaw;
+    m_lastMoveWorldYawValid = true;
+    if (m_crowdTransitGraceActive && !finalHoldFacing
         && (fabsf(fwd) > 10.0f || fabsf(side) > 10.0f))
     {
         float oldViewY = view.y;

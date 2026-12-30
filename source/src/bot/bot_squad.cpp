@@ -27,6 +27,7 @@
 #include "profile.h"
 #include "linux_offsets.h"
 #include "bot_internal.h"
+#include "engage_facing_math.h"
 #include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
@@ -39,6 +40,8 @@ extern CfgVar                insbot_ads_mode;
 extern CfgVar                insbot_dead_cmds;
 extern CfgVar                insbot_cover_search_radius;
 extern CfgVar                insbot_cover_v2;
+extern CfgVar                insbot_engage_facing_dist;
+extern CfgVar                insbot_engage_facing_time;
 extern CfgVar                insbot_debug;
 extern CfgVar                insbot_intel_time;
 
@@ -675,7 +678,10 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                     {
                         if (xyd(pos, m_suppressReposPoint) > 24.0f)
                         {
+                            m_engagePointLock = true;
+                            m_engagePointLockPos = wp;
                             MoveToward(m_suppressReposPoint, fwd, side, buttons, view);
+                            m_engagePointLock = false;
                             return;   // keep reposition movement — do NOT fall through
                                       // to the branch trailing fwd=0/side=0 stop
                         }
@@ -730,7 +736,23 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                 Vector sidestepTarget = pos + sideDir * 60.0f;
                 if (SideStepOpen(sidestepTarget))
                 {
+                    if (!m_aimingAtEnemy)
+                    {
+                        bool recentEngage = (engage_facing::DecideMoveFacingMode(
+                            false, false, false, false, m_hasLastEngage,
+                            now, m_lastEngageTime,
+                            insbot_engage_facing_time.GetFloat(),
+                            60.0f, insbot_engage_facing_dist.GetFloat())
+                            == engage_facing::FACING_LOCK_POINT);
+                        if (!recentEngage)
+                        {
+                            view.y = guardYaw;
+                            view.x = 0.0f;
+                        }
+                        m_engageViewLock = true;
+                    }
                     MoveToward(sidestepTarget, fwd, side, buttons, view);
+                    m_engageViewLock = false;
                 }
                 else
                 {
@@ -754,7 +776,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
     {
         MoveToward(targetSlot, fwd, side, buttons, view);
 
-        if (!m_aimingAtEnemy && !m_traversingLadder && m_ladderPhase == LADDER_PHASE_NONE
+        if (!m_aimingAtEnemy && !m_engageHoldingView && !m_traversingLadder && m_ladderPhase == LADDER_PHASE_NONE
             && !DoorAhead(view.y) && distToSlot < 350.0f)
         {
             float mvDx = targetSlot.x - pos.x, mvDy = targetSlot.y - pos.y;
