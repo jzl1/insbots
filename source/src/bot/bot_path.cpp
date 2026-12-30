@@ -30,6 +30,7 @@
 #include "in_buttons.h"
 #include "bot.h"
 #include "nav.h"
+#include "nav_terrain_math.h"
 #include "objective.h"
 #include "profile.h"
 #include "bot_internal.h"
@@ -91,8 +92,6 @@ void CInsBot::UpdatePathTo(const Vector &goal, bool force)
     {
         // off-mesh right now (spawn point not covered, or goal truly off the
         // mesh): fall back to the wall-aware direct walk and retry quickly.
-        ResetDoorwayRunway();
-
         m_pathLen = 0;
         m_pathResult = BOT_PATH_NONE;
     m_pathContinues = false;
@@ -359,14 +358,16 @@ static bool PositionOnAreaSurface(int areaIdx, const Vector &pos,
         || pos.y < a->lo.y - 8.0f || pos.y > a->hi.y + 8.0f)
         return false;
     float floorZ = g_NavMesh.GetZ(areaIdx, pos.x, pos.y);
-    if (floorZ <= pos.z + 16.0f && floorZ >= pos.z - 16.0f)
+    if (floorZ <= pos.z + nav_terrain::kSurfaceAreaZTol
+        && floorZ >= pos.z - nav_terrain::kSurfaceAreaZTol)
         return true;
     // Some malformed NAV floors are far from the physical surface. Only use
     // the physical trace when the NAV value is already outside tolerance; this
     // keeps sloped stairs, where a downward point trace can land on a lower
     // tread, on their existing behavior.
     floorZ = g_NavMesh.TraceFloorZ(areaIdx, pos.x, pos.y, pos.z);
-    return floorZ <= pos.z + 16.0f && floorZ >= pos.z - 16.0f;
+    return floorZ <= pos.z + nav_terrain::kSurfaceAreaZTol
+        && floorZ >= pos.z - nav_terrain::kSurfaceAreaZTol;
 }
 
 // Ladder ownership needs a stricter feet-on-floor test than ordinary terrain
@@ -718,8 +719,6 @@ bool CInsBot::AdvanceWaypoint()
             // BuildPath returned a truncated prefix: the route continues past
             // the buffer, so repath immediately from the actual prefix
             // endpoint instead of treating the prefix end as the final goal.
-            ResetDoorwayRunway();
-
             m_pathLen = 0;
             m_pathResult = BOT_PATH_NONE;
             m_pathCursor = 0;
@@ -756,8 +755,6 @@ bool CInsBot::AdvanceWaypoint()
         && actualArea != m_path[m_pathCursor - 1] && !ladderEdge
         && !physicallyOnEdge)
     {
-        ResetDoorwayRunway();
-
         m_pathLen = 0;
         m_pathResult = BOT_PATH_NONE;
     m_pathContinues = false;
@@ -836,8 +833,6 @@ bool CInsBot::AdvanceWaypoint()
         const NavAreaData *a = g_NavMesh.Area(m_path[m_pathCursor]);
         if (!a)
         {
-            ResetDoorwayRunway();
-
             m_pathLen = 0;
             m_pathResult = BOT_PATH_NONE;
             m_pathCursor = 0;
@@ -871,27 +866,23 @@ bool CInsBot::AdvanceWaypoint()
         }
     }
 
-    float dx = wp.x - pos.x, dy = wp.y - pos.y;
-    // Open terrain keeps the old "step 48u into the destination" extension.
-    // At a confirmed doorway, aim exactly at the portal plane and let the
-    // crossing test advance the cursor after the hull enters the opening.
-    if (!sourceTurn && !virtualWp
-        && dx * dx + dy * dy < 40.0f * 40.0f && m_pathCursor > 0)
+    // Open terrain extends past the portal into the destination area once
+    // within 40u OR already past the portal plane (monotonic forward lead, so
+    // crossing >40u past a bumpy portal never snaps the waypoint back behind
+    // the bot). Confirmed doorways keep the portal plane target.
+    if (!sourceTurn && !virtualWp && m_pathCursor > 0)
     {
-        // Keep moving a short distance INSIDE the destination area until the
-        // strict area lookup confirms the crossing. This avoids stopping on the
-        // portal while also preventing a wall-side proximity false positive.
         const NavAreaData *next = g_NavMesh.Area(m_path[m_pathCursor]);
         if (next)
         {
-            float ix = next->center.x - wp.x;
-            float iy = next->center.y - wp.y;
-            float ilen = sqrtf(ix * ix + iy * iy);
-            if (ilen > 1.0f)
+            float extX = wp.x, extY = wp.y;
+            if (nav_terrain::ComputePortalStepExtension(
+                    pos.x, pos.y, wp.x, wp.y,
+                    next->center.x, next->center.y,
+                    extX, extY))
             {
-                float step = ilen < 48.0f ? ilen : 48.0f;
-                wp.x += ix * (step / ilen);
-                wp.y += iy * (step / ilen);
+                wp.x = extX;
+                wp.y = extY;
                 wp.z = g_NavMesh.GetZ(m_path[m_pathCursor], wp.x, wp.y);
             }
         }

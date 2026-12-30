@@ -28,6 +28,7 @@
 #include "in_buttons.h"
 #include "bot.h"
 #include "nav.h"
+#include "nav_corner_math.h"
 #include "objective.h"
 #include "profile.h"
 #include "bot_internal.h"
@@ -220,116 +221,136 @@ bool HasDoorwayLineOfSight(const Vector &from, const Vector &to)
     return !tr.startsolid && !tr.allsolid && tr.fraction >= 0.95f;
 }
 
-bool CInsBot::ProbeUpcomingDoorwayRunway(DoorwayRunwayState &outRunway)
+bool CInsBot::ProbeUpcomingNavDoorway(NavDoorwayProbe &outProbe)
 {
-    if (!insbot_doorway_sprint.GetBool())
-    {
-        outRunway.active = false;
-        return false;
-    }
+    memset(&outProbe, 0, sizeof(outProbe));
     if (m_pathLen <= 0 || m_pathCursor >= m_pathLen || !m_info)
-    {
-        outRunway.active = false;
         return false;
-    }
 
     Vector pos = m_info->GetAbsOrigin();
     int startIdx = (m_pathCursor > 0) ? m_pathCursor - 1 : 0;
     int maxCheck = (m_pathCursor + 2 < m_pathLen) ? m_pathCursor + 2 : m_pathLen - 1;
+    const float maxDistSq = nav_corner::kDoorwayControlDist * nav_corner::kDoorwayControlDist;
 
     for (int i = startIdx; i <= maxCheck && i + 1 < m_pathLen; i++)
     {
         int fromIdx = m_path[i];
         int toIdx = m_path[i + 1];
-        Vector safeCenter; float safeHalf = 0.0f;
-        if (g_NavMesh.GetPhysicalPortal(fromIdx, toIdx, safeCenter, safeHalf))
+        Vector safeCenter, physAxis;
+        float safeHalf = 0.0f;
+        if (!g_NavMesh.GetPhysicalPortal(fromIdx, toIdx, safeCenter, physAxis, safeHalf))
+            continue;
+        if (safeHalf <= 0.0f || safeHalf >= 40.0f)
+            continue;
+
+        float dx = safeCenter.x - pos.x;
+        float dy = safeCenter.y - pos.y;
+        float distSq = dx * dx + dy * dy;
+        if (distSq > maxDistSq)
+            continue;
+
+        const NavAreaData *fromA = g_NavMesh.Area(fromIdx);
+        const NavAreaData *toA = g_NavMesh.Area(toIdx);
+        if (!fromA || !toA) continue;
+
+        float axisLen = sqrtf(physAxis.x * physAxis.x + physAxis.y * physAxis.y);
+        Vector seamAxis = (axisLen >= 0.5f)
+                        ? Vector(physAxis.x / axisLen, physAxis.y / axisLen, 0.0f)
+                        : Vector(1.0f, 0.0f, 0.0f);
+        Vector normal(seamAxis.y, -seamAxis.x, 0.0f);
+        Vector toTravel = toA->center - fromA->center;
+        if (toTravel.x * normal.x + toTravel.y * normal.y < 0.0f)
         {
-            float dx = safeCenter.x - pos.x;
-            float dy = safeCenter.y - pos.y;
-            float distSq = dx * dx + dy * dy;
-            if (distSq <= 220.0f * 220.0f)
+            normal.x = -normal.x;
+            normal.y = -normal.y;
+        }
+
+        // Skip portals the bot has already passed through.
+        float dotNormal = (pos.x - safeCenter.x) * normal.x
+                        + (pos.y - safeCenter.y) * normal.y;
+        if (dotNormal > 16.0f)
+            continue;
+
+        float dist = sqrtf(distSq);
+        float crossTrack = fabsf((pos.x - safeCenter.x) * seamAxis.x
+                               + (pos.y - safeCenter.y) * seamAxis.y);
+
+        float portalYaw = atan2f(normal.y, normal.x) * nav_corner::kRadToDeg;
+        float approachYaw = (dist > 4.0f)
+                          ? atan2f(dy, dx) * nav_corner::kRadToDeg
+                          : portalYaw;
+        float approachAng = fabsf(nav_corner::WrapAngleDeg(portalYaw - approachYaw));
+
+        // Check how sharply the path bends immediately after exiting the doorway.
+        float exitTurn = 0.0f;
+        if (i + 2 < m_pathLen)
+        {
+            Vector nextPt, nextAxis;
+            float nextHalf = 0.0f;
+            bool haveNext = g_NavMesh.GetPortalMerged(m_path[i + 1], m_path[i + 2],
+                                                      nextPt, nextAxis, nextHalf);
+            if (!haveNext)
             {
-                const NavAreaData *fromA = g_NavMesh.Area(fromIdx);
-                const NavAreaData *toA = g_NavMesh.Area(toIdx);
-                if (!fromA || !toA) continue;
-
-                float lx = fromA->lo.x > toA->lo.x ? fromA->lo.x : toA->lo.x;
-                float hx = fromA->hi.x < toA->hi.x ? fromA->hi.x : toA->hi.x;
-                float ly = fromA->lo.y > toA->lo.y ? fromA->lo.y : toA->lo.y;
-                float hy = fromA->hi.y < toA->hi.y ? fromA->hi.y : toA->hi.y;
-
-                Vector seamAxis = ((hx - lx) <= (hy - ly))
-                                ? Vector(0.0f, 1.0f, 0.0f)
-                                : Vector(1.0f, 0.0f, 0.0f);
-                Vector normal(seamAxis.y, -seamAxis.x, 0.0f);
-                Vector toTravel = toA->center - fromA->center;
-                if (toTravel.x * normal.x + toTravel.y * normal.y < 0.0f)
+                const NavAreaData *na = g_NavMesh.Area(m_path[i + 2]);
+                if (na) { nextPt = na->center; haveNext = true; }
+            }
+            if (haveNext)
+            {
+                float ex = nextPt.x - safeCenter.x;
+                float ey = nextPt.y - safeCenter.y;
+                if (ex * ex + ey * ey > 16.0f * 16.0f)
                 {
-                    normal.x = -normal.x;
-                    normal.y = -normal.y;
+                    float exitYaw = atan2f(ey, ex) * nav_corner::kRadToDeg;
+                    exitTurn = fabsf(nav_corner::WrapAngleDeg(exitYaw - portalYaw));
                 }
-
-                // Check half-space approach: if bot is already past portal threshold, skip to next edge
-                float dotNormal = (pos.x - safeCenter.x) * normal.x + (pos.y - safeCenter.y) * normal.y;
-                if (dotNormal > 16.0f)
-                    continue;
-
-                Vector runwayPoint = safeCenter - normal * 120.0f;
-                runwayPoint.z = safeCenter.z;
-
-                bool prevBraked = m_doorwayRunway.active
-                    && (fabsf(m_doorwayRunway.center.x - safeCenter.x) < 4.0f)
-                    && (fabsf(m_doorwayRunway.center.y - safeCenter.y) < 4.0f)
-                    && m_doorwayRunway.apexBraked;
-
-                outRunway.active = true;
-                outRunway.center = safeCenter;
-                outRunway.normal = normal;
-                outRunway.runwayPoint = runwayPoint;
-                outRunway.halfSpan = safeHalf;
-                outRunway.distToPortal = sqrtf(distSq);
-                outRunway.apexBraked = prevBraked;
-                int currentEdgeIdx = (m_pathCursor > 0) ? (m_pathCursor - 1) : 0;
-                outRunway.isImmediateEdge = (i == currentEdgeIdx);
-
-                float portalYaw = atan2f(normal.y, normal.x) * (180.0f / 3.14159265f);
-                float travelYaw = m_haveLastNavMoveYaw ? m_lastNavMoveYaw : m_curAngles.y;
-                outRunway.turnAngle = fabsf(SignedAngleDiff(portalYaw, travelYaw));
-
-                outRunway.isChained = false;
-                if (i + 2 < m_pathLen)
-                {
-                    Vector nextCenter; float nextHalf = 0.0f;
-                    if (g_NavMesh.GetPhysicalPortal(m_path[i + 1],
-                                                    m_path[i + 2],
-                                                    nextCenter, nextHalf))
-                    {
-                        float cdx = nextCenter.x - safeCenter.x, cdy = nextCenter.y - safeCenter.y;
-                        if (cdx * cdx + cdy * cdy <= 130.0f * 130.0f)
-                            outRunway.isChained = true;
-                    }
-                }
-                return true;
             }
         }
+
+        bool isChained = false;
+        if (i + 2 < m_pathLen)
+        {
+            Vector nextCenter; float nextHalf = 0.0f;
+            if (g_NavMesh.GetPhysicalPortal(m_path[i + 1], m_path[i + 2],
+                                            nextCenter, nextHalf))
+            {
+                float cdx = nextCenter.x - safeCenter.x;
+                float cdy = nextCenter.y - safeCenter.y;
+                if (cdx * cdx + cdy * cdy <= 130.0f * 130.0f)
+                    isChained = true;
+            }
+        }
+
+        int currentEdgeIdx = (m_pathCursor > 0) ? (m_pathCursor - 1) : 0;
+        outProbe.active = true;
+        outProbe.center = safeCenter;
+        outProbe.normal = normal;
+        outProbe.halfSpan = safeHalf;
+        outProbe.distToPortal = dist;
+        outProbe.crossTrack = crossTrack;
+        outProbe.approachAngleDeg = approachAng;
+        outProbe.exitTurnDeg = exitTurn;
+        outProbe.doorClear = true;
+        outProbe.isChained = isChained;
+        outProbe.isImmediateEdge = (i == currentEdgeIdx);
+        return true;
     }
-    outRunway.active = false;
+
     return false;
 }
 
-bool CInsBot::VerifyDoorwayHullClearance(DoorwayRunwayState &runway)
+bool CInsBot::VerifyDoorwayHullClearance(NavDoorwayProbe &probe)
 {
-    if (!enginetrace || !runway.active) return true;
+    if (!enginetrace || !probe.active) return true;
     float now = Now();
     if (now >= 0.0f && now < m_nextDoorwayHullCheck && (m_nextDoorwayHullCheck - now) <= 0.5f)
     {
-        runway.doorClear = m_doorwayHullCache;
+        probe.doorClear = m_doorwayHullCache;
         return m_doorwayHullCache;
     }
     m_nextDoorwayHullCheck = now + 0.15f;
 
-    Vector start = runway.center - runway.normal * 30.0f;
-    Vector end   = runway.center + runway.normal * 48.0f;
+    Vector start = probe.center - probe.normal * 30.0f;
+    Vector end   = probe.center + probe.normal * 48.0f;
     start.z += 16.0f;
     end.z   += 16.0f;
 
@@ -341,39 +362,18 @@ bool CInsBot::VerifyDoorwayHullClearance(DoorwayRunwayState &runway)
     trace_t tr;
     enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &filter, &tr);
 
-    if (tr.fraction < 1.0f)
-    {
-        if (tr.m_pEnt)
-        {
-            IServerUnknown *unk = (IServerUnknown *)tr.m_pEnt;
-            if (unk && unk->GetNetworkable())
-            {
-                const char *cn = unk->GetNetworkable()->GetClassName();
-                if (cn && (!strncmp(cn, "func_door", 9) || !strncmp(cn, "prop_door", 9)))
-                {
-                    runway.isSwingDoor = true;
-                    runway.doorClear = false;
-                    return false;
-                }
-            }
-        }
-        runway.doorClear = false;
-        m_doorwayHullCache = false;
-        return false;
-    }
-
-    runway.isSwingDoor = false;
-    runway.doorClear = true;
-    m_doorwayHullCache = true;
-    return true;
+    bool clear = (!tr.startsolid && !tr.allsolid && tr.fraction >= 1.0f);
+    probe.doorClear = clear;
+    m_doorwayHullCache = clear;
+    return clear;
 }
 
-bool CInsBot::TeammateInDoorwayCorridor(const DoorwayRunwayState &runway, int mySlot) const
+bool CInsBot::TeammateInDoorwayCorridor(const NavDoorwayProbe &probe, int mySlot) const
 {
-    if (!runway.active || !m_info || DMCompat_IsFFA()) return false;
+    if (!probe.active || !m_info || DMCompat_IsFFA()) return false;
     Vector pos = m_info->GetAbsOrigin();
-    Vector toMe = pos - runway.center;
-    float myAlongNormal = toMe.x * runway.normal.x + toMe.y * runway.normal.y;
+    Vector toMe = pos - probe.center;
+    float myAlongNormal = toMe.x * probe.normal.x + toMe.y * probe.normal.y;
 
     int limit = gpGlobals->maxClients < 64 ? gpGlobals->maxClients : 64;
     for (int i = 0; i < limit; i++)
@@ -385,11 +385,11 @@ bool CInsBot::TeammateInDoorwayCorridor(const DoorwayRunwayState &runway, int my
         if (other->m_teamSlot != m_teamSlot) continue;
 
         Vector otherPos = other->m_info->GetAbsOrigin();
-        Vector toOther = otherPos - runway.center;
+        Vector toOther = otherPos - probe.center;
         float distSq = toOther.x * toOther.x + toOther.y * toOther.y;
         if (distSq > 160.0f * 160.0f) continue;
 
-        float alongNormal = toOther.x * runway.normal.x + toOther.y * runway.normal.y;
+        float alongNormal = toOther.x * probe.normal.x + toOther.y * probe.normal.y;
         // Only count teammates who are ahead of me along the approach corridor
         if (alongNormal > (myAlongNormal + 16.0f) && alongNormal <= 48.0f)
         {

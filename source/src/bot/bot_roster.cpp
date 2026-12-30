@@ -2258,7 +2258,7 @@ void CBotRoster::InvalidateNavMeshState(bool reloadSucceeded)
     {
         if (m_bots[i].m_inUse)
         {
-            m_bots[i].ResetDoorwayRunway();
+            m_bots[i].m_navDoorway.active = false;
             m_bots[i].m_pathLen = 0;
             m_bots[i].m_pathResult = BOT_PATH_NONE;
             m_bots[i].m_pathContinues = false;

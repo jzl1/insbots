@@ -322,7 +322,8 @@ void CInsBot::ThinkDeadReset(float now)
     m_vehicleLastProbe    = 0.0f;
     m_steerBaseTime       = -1000.0f;
     m_steerLastYaw        = 0.0f;
-    ResetDoorwayRunway();
+    m_navDoorway.active   = false;
+    m_navCornerAllowSprint = true;
 
     m_pathLen = 0;
     m_pathResult = BOT_PATH_NONE;
@@ -694,6 +695,8 @@ void CInsBot::ThinkAlive()
     m_haveNavDest = false;   // set true by movement code below if a dest is chosen
     m_traversingLadder = false;
     m_navTurnAngle = 0.0f;
+    m_navCornerAllowSprint = true;
+    m_navDoorway.active = false;
     m_flankRouteBiasActive = false;
 
     extern CfgVar insbot_freeze;
@@ -2970,44 +2973,12 @@ overwatch_done:
             m_nextUseTime = now + 0.3f;   // cheap periodic check while moving
     }
 
-    // ---------------- doorway approach speed / sprint ----------------
-    // Drop +sprint before the approach tile. The game then applies its normal
-    // non-sprint run speed while the waypoint controller retains full input;
-    // lowering the input itself kept leaders in the frame too long and let
-    // followers compress into them.
-    // Doorway apex braking timer (single-shot per approach)
-    if (m_doorwayRunway.active && !m_doorwayRunway.apexBraked
-        && m_doorwayRunway.turnAngle > 35.0f
-        && m_doorwayRunway.distToPortal > 80.0f && m_doorwayRunway.distToPortal < 160.0f)
-    {
-        m_doorwayApexBrakingUntil = now + 0.28f;
-        m_doorwayRunway.apexBraked = true;
-    }
-
-    // CQB Threat detection at doorway
-    bool cqbThreatAhead = false;
-    if (m_doorwayRunway.active && m_doorwayRunway.distToPortal < 160.0f)
-    {
-        if (m_enemyIndex != 0) cqbThreatAhead = true;
-        if (now - m_enemyLastSeen < 3.0f) cqbThreatAhead = true;
-        if (m_hearUntil > now) cqbThreatAhead = true;
-    }
-
-    bool doorwaySprintAllowed = true;
-    if (m_doorwayRunway.active)
-    {
-        if (!m_doorwayRunway.doorClear)
-            doorwaySprintAllowed = false;
-        if (now < m_doorwayApexBrakingUntil)
-            doorwaySprintAllowed = false;
-        if (cqbThreatAhead)
-            doorwaySprintAllowed = false;
-        if (m_doorwayRunway.isChained)
-            doorwaySprintAllowed = false;
-        if (TeammateInDoorwayCorridor(m_doorwayRunway, engine ? engine->IndexOfEdict(m_edict) - 1 : -1))
-            doorwaySprintAllowed = false;
-    }
-
+    // ---------------- corner / doorway sprint gating ----------------
+    // MoveToward's unified corner controller (nav_corner_math.h) already sets
+    // m_navCornerAllowSprint based on path curvature, immediate turn angle,
+    // doorway clearance/alignment, teammate occupancy, CQB threat, and
+    // insbot_doorway_sprint. Dropping +sprint before turns/misaligned doorways
+    // also restores INS:MIC sidemove so vector steering can cut tight corners.
     bool inWater = m_inWaterCache;
     if (enginetrace && (now >= m_nextWaterCheck || now < m_nextWaterCheck - 1.0f))
     {
@@ -3022,20 +2993,22 @@ overwatch_done:
         buttons &= ~INS_IN_SPRINT;
         if (fwd > 220.0f) fwd = 220.0f;
     }
-    else if (doorwaySprintAllowed
+    else if (m_navCornerAllowSprint
         && !m_traversingLadder && insbot_sprint.GetBool() && !engaging && m_nadeState == 0
         && m_reloadUntil <= now && fwd > 100.0f && fabsf(side) < 60.0f
         && !(buttons & IN_DUCK))
     {
         buttons |= INS_IN_SPRINT;
     }
-    // Collision grace removes the crowd reason for the doorway no-sprint
-    // approach. Let the column move at normal sprint speed while it is
-    // non-blocking; doorway_sprint remains a separate opt-in.
-    if ((HasCrowdTransitGrace()
-         || (m_spawnNoCollideActive && !m_spawnNoCollideExpired))
+    // Collision grace removes the crowd reason for slowing down at chokes, but
+    // still respects corner/doorway alignment so grace columns do not overshoot
+    // sharp turns or smash into jambs.
+    if (!inWater
+        && (HasCrowdTransitGrace()
+            || (m_spawnNoCollideActive && !m_spawnNoCollideExpired))
+        && m_navCornerAllowSprint
         && !m_traversingLadder && insbot_sprint.GetBool()
-        && (fwd > 100.0f || side > 100.0f || side < -100.0f)
+        && fwd > 100.0f && fabsf(side) < 60.0f
         && !(buttons & IN_DUCK))
         buttons |= INS_IN_SPRINT;
 
@@ -3369,7 +3342,7 @@ overwatch_done:
                 }
                 if (!m_traversingLadder)
                 {
-                    ResetDoorwayRunway();
+                    m_navDoorway.active = false;
 
                     m_pathLen = 0;
                     m_pathResult = BOT_PATH_NONE;
@@ -3604,22 +3577,22 @@ void CInsBot::DebugDraw()
         }
     }
 
-    // Doorway Runway & Clearance Overlay
-    if (m_doorwayRunway.active && debugoverlay)
+    // Doorway Approach & Clearance Overlay
+    if (m_navDoorway.active && debugoverlay)
     {
-        debugoverlay->AddLineOverlay(m_doorwayRunway.runwayPoint + Vector(0, 0, 16),
-                                     m_doorwayRunway.center + Vector(0, 0, 16),
+        debugoverlay->AddLineOverlay(m_navDoorway.center - m_navDoorway.normal * 36.0f + Vector(0, 0, 16),
+                                     m_navDoorway.center + m_navDoorway.normal * 36.0f + Vector(0, 0, 16),
                                      255, 255, 255, false, dur);
 
-        Vector pAxis(-m_doorwayRunway.normal.y, m_doorwayRunway.normal.x, 0.0f);
-        Vector p1 = m_doorwayRunway.center + pAxis * m_doorwayRunway.halfSpan + Vector(0, 0, 16);
-        Vector p2 = m_doorwayRunway.center - pAxis * m_doorwayRunway.halfSpan + Vector(0, 0, 16);
+        Vector pAxis(-m_navDoorway.normal.y, m_navDoorway.normal.x, 0.0f);
+        Vector p1 = m_navDoorway.center + pAxis * m_navDoorway.halfSpan + Vector(0, 0, 16);
+        Vector p2 = m_navDoorway.center - pAxis * m_navDoorway.halfSpan + Vector(0, 0, 16);
         debugoverlay->AddLineOverlay(p1, p2, 64, 255, 64, false, dur);
 
-        int br = m_doorwayRunway.doorClear ? 32 : 255;
-        int bg = m_doorwayRunway.doorClear ? 128 : 32;
-        int bb = m_doorwayRunway.doorClear ? 255 : 32;
-        debugoverlay->AddBoxOverlay(m_doorwayRunway.center,
+        int br = m_navDoorway.doorClear ? 32 : 255;
+        int bg = m_navDoorway.doorClear ? 128 : 32;
+        int bb = m_navDoorway.doorClear ? 255 : 32;
+        debugoverlay->AddBoxOverlay(m_navDoorway.center,
                                     Vector(-16, -16, 0), Vector(16, 16, 72),
                                     QAngle(0, 0, 0), br, bg, bb, 40, dur);
     }

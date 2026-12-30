@@ -273,21 +273,20 @@ inline bool CoverAvoidActive(const int *slots, const float *until, int count,
 }
 
 // ============================================================================
-// Doorway Runway & Sprint State
+// Upcoming Physical Doorway Probe State (fed into nav_corner_math.h)
 // ============================================================================
-struct DoorwayRunwayState
+struct NavDoorwayProbe
 {
     bool   active;
     Vector center;
     Vector normal;
-    Vector runwayPoint;
     float  halfSpan;
     float  distToPortal;
-    float  turnAngle;
-    bool   isSwingDoor;
+    float  crossTrack;
+    float  approachAngleDeg;
+    float  exitTurnDeg;
     bool   doorClear;
     bool   isChained;
-    bool   apexBraked;
     bool   isImmediateEdge;
 };
 
@@ -681,8 +680,8 @@ private:
     bool   m_doorCached;
     bool   m_chokeCached;
     bool   m_lowObstacleCached;
-    DoorwayRunwayState m_doorwayRunway;
-    float  m_doorwayApexBrakingUntil;
+    NavDoorwayProbe m_navDoorway;
+    bool   m_navCornerAllowSprint;
     // corridor-approach prediction: the path ahead is about to enter a tight
     // corridor (a contiguous run of narrow portals/areas), so the column
     // merges to single-file and stops passing before the mouth
@@ -950,10 +949,9 @@ bool   m_chosenCoverIsLow;  // true if accepted cover is low-only (crate/sandbag
     bool  DoorAhead(float yawDeg, Vector *doorOut = 0) const; // closed door in front -> press +use
     bool  ChokeAhead(float yawDeg, Vector *chokeOut = 0) const;   // robust doorway/archway/chokepoint detection
     bool  SourceTurnForEdge(int fromArea, int toArea, const Vector &pos) const; // automatic only at physical chokes
-    void  ResetDoorwayRunway();
-    bool  ProbeUpcomingDoorwayRunway(DoorwayRunwayState &outRunway);
-    bool  VerifyDoorwayHullClearance(DoorwayRunwayState &runway);
-    bool  TeammateInDoorwayCorridor(const DoorwayRunwayState &runway, int mySlot) const;
+    bool  ProbeUpcomingNavDoorway(NavDoorwayProbe &outProbe);
+    bool  VerifyDoorwayHullClearance(NavDoorwayProbe &probe);
+    bool  TeammateInDoorwayCorridor(const NavDoorwayProbe &probe, int mySlot) const;
     bool  SafeStandSpot(const Vector &dest, float minPlayerSep = 56.0f) const; // room to stand at dest (teleport safety)
     bool  FindSafeTeleportSpot(int fromArea, int destArea, const Vector &pos,
                                Vector &dest) const;

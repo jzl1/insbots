@@ -7,6 +7,7 @@
 #include <math.h>
 
 #include "nav.h"
+#include "nav_terrain_math.h"
 #include "tactical_geometry_math.h"
 #include "profile.h"
 #ifndef TESTING_NATIVE
@@ -1723,18 +1724,15 @@ int CNavMesh::FindArea(const Vector &pos) const
     INSPROF_SCOPE(INSPROF_FINDAREA);
     int best = -1;
     float bestSurfaceZ = -3.4e38f;
-    const float testZ = pos.z + 5.0f;
+    int troughBest = -1;
+    float troughBestZ = 3.4e38f;
 
     // Match Source's CNavMesh::GetNavArea semantics: among areas whose exact
     // 2D bounds contain the position, use the highest NAV surface immediately
-    // beneath it.  The old lookup expanded every rectangle by 8 units and
-    // compared against center.z.  Across a thin wall that let the rectangle on
-    // the far side win even though the bot was physically standing on this one.
-    // The spatial grid limits this pass to the 3x3 cells around the position
-    // instead of scanning every area on the map.
-    // BuildGrid inserts every area into every cell its [lo..hi] XY rectangle
-    // overlaps using the exact same cell index formula, so any area containing
-    // (pos.x, pos.y) is guaranteed to reside in cell (cx, cy).
+    // beneath it (within +5u above feet). If a concave displacement/rubble
+    // trough puts feet slightly below the quad's bilinear plane (5u..20u),
+    // track the lowest such surface as a single-pass fallback before dropping
+    // to the off-mesh search. Stacked floors (>= 96u) stay strictly excluded.
     if (m_gridStart && m_gridW > 0 && m_gridH > 0)
     {
         int cx = (int)((pos.x - m_gridMinX) / m_gridCell);
@@ -1750,18 +1748,30 @@ int CNavMesh::FindArea(const Vector &pos) const
                 if (pos.y < a.lo.y || pos.y > a.hi.y) continue;
 
                 float surfaceZ = GetZ(i, pos.x, pos.y);
-                if (surfaceZ > testZ) continue;          // area is above the bot
-                if (surfaceZ < pos.z - 120.0f) continue; // too far beneath the bot
-                if (surfaceZ > bestSurfaceZ + NAV_LOOKUP_TIE_EPS
-                    || (fabsf(surfaceZ - bestSurfaceZ) <= NAV_LOOKUP_TIE_EPS
-                        && (best < 0 || i < best)))
+                if (nav_terrain::IsFindAreaStrictZ(surfaceZ, pos.z))
                 {
-                    bestSurfaceZ = surfaceZ;
-                    best = i;
+                    if (surfaceZ > bestSurfaceZ + NAV_LOOKUP_TIE_EPS
+                        || (fabsf(surfaceZ - bestSurfaceZ) <= NAV_LOOKUP_TIE_EPS
+                            && (best < 0 || i < best)))
+                    {
+                        bestSurfaceZ = surfaceZ;
+                        best = i;
+                    }
+                }
+                else if (best < 0 && nav_terrain::IsFindAreaTroughZ(surfaceZ, pos.z))
+                {
+                    if (surfaceZ < troughBestZ - NAV_LOOKUP_TIE_EPS
+                        || (fabsf(surfaceZ - troughBestZ) <= NAV_LOOKUP_TIE_EPS
+                            && (troughBest < 0 || i < troughBest)))
+                    {
+                        troughBestZ = surfaceZ;
+                        troughBest = i;
+                    }
                 }
             }
         }
         if (best >= 0) return best;
+        if (troughBest >= 0) return troughBest;
     }
     else
     {
@@ -1772,17 +1782,29 @@ int CNavMesh::FindArea(const Vector &pos) const
             if (pos.y < a.lo.y || pos.y > a.hi.y) continue;
 
             float surfaceZ = GetZ(i, pos.x, pos.y);
-            if (surfaceZ > testZ) continue;          // area is above the bot
-            if (surfaceZ < pos.z - 120.0f) continue; // too far beneath the bot
-            if (surfaceZ > bestSurfaceZ + NAV_LOOKUP_TIE_EPS
-                || (fabsf(surfaceZ - bestSurfaceZ) <= NAV_LOOKUP_TIE_EPS
-                    && (best < 0 || i < best)))
+            if (nav_terrain::IsFindAreaStrictZ(surfaceZ, pos.z))
             {
-                bestSurfaceZ = surfaceZ;
-                best = i;
+                if (surfaceZ > bestSurfaceZ + NAV_LOOKUP_TIE_EPS
+                    || (fabsf(surfaceZ - bestSurfaceZ) <= NAV_LOOKUP_TIE_EPS
+                        && (best < 0 || i < best)))
+                {
+                    bestSurfaceZ = surfaceZ;
+                    best = i;
+                }
+            }
+            else if (best < 0 && nav_terrain::IsFindAreaTroughZ(surfaceZ, pos.z))
+            {
+                if (surfaceZ < troughBestZ - NAV_LOOKUP_TIE_EPS
+                    || (fabsf(surfaceZ - troughBestZ) <= NAV_LOOKUP_TIE_EPS
+                        && (troughBest < 0 || i < troughBest)))
+                {
+                    troughBestZ = surfaceZ;
+                    troughBest = i;
+                }
             }
         }
         if (best >= 0) return best;
+        if (troughBest >= 0) return troughBest;
     }
 
     // The position is genuinely off the mesh. Find the nearest point ON an
@@ -2922,7 +2944,8 @@ bool CNavMesh::IsOnAreaLanding(int areaIdx, const Vector &pos, float maxZDelta) 
         || pos.y < a->lo.y || pos.y > a->hi.y)
         return false;
     float floorZ = TraceFloorZ(areaIdx, pos.x, pos.y, pos.z);
-    return fabsf(floorZ - pos.z) <= maxZDelta;
+    float navZ = GetZ(areaIdx, pos.x, pos.y);
+    return nav_terrain::IsLandingSurfaceZValid(pos.z, floorZ, navZ, maxZDelta);
 }
 
 bool CNavMesh::CrossedEdgeIntoArea(int fromIdx, int toIdx, const Vector &pos) const

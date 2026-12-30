@@ -28,6 +28,8 @@
 #include "in_buttons.h"
 #include "bot.h"
 #include "nav.h"
+#include "nav_terrain_math.h"
+#include "nav_corner_math.h"
 #include "objective.h"
 #include "bot_internal.h"
 #include "vehicle_steer_math.h"
@@ -47,6 +49,7 @@ extern CfgVar                insbot_engage_facing_dist;
 extern CfgVar                insbot_engage_facing_time;
 extern CfgVar                insbot_avoid_vehicles;
 extern CfgVar                insbot_sprint;
+extern CfgVar                insbot_doorway_sprint;
 extern CfgVar                insbot_streaming;
 extern CfgVar                insbot_doorway_teleport;
 extern CfgVar                insbot_doorway_teleport_time;
@@ -958,64 +961,25 @@ static void Cmd_InsBot_SteerStatus()
 }
 static ConCommand insbot_steer_status_cmd("insbot_steer_status", Cmd_InsBot_SteerStatus, "Print steering status of all alive bots");
 
-// Turn a non-combat bot toward its movement direction at a finite
-// body-friendly rate. INS multiplies human turn input by cl_anglespeedkey
-// (default 0.67) while +sprint is held; bots submit final angles, so while
-// sprinting they turn faster and ease off the throttle through the corner.
-//
-// The important part for cornering feel: the WISH direction is steered at the
-// target immediately using view-relative fwd/side, instead of holding
-// fwd=speed along the current view. Holding fwd along the old view while the
-// camera rotates slowly is what made bots slide wide ("butter") around nav
-// corners; strafing the wish vector toward the waypoint makes the body cut the
-// corner while the head turns at a human-like rate.
+// Unified navigation steering & view update (backed by nav_corner_math.h).
+// Camera turns at a consistent fast rate (540 deg/s cornering, 720 deg/s
+// straight) — never slower when braking. When not sprinting, vector steering
+// directs velocity straight at targetYaw while the head catches up; when
+// sprinting, remaining angle > 15 deg automatically drops sprint so INS:MIC's
+// sprint sidemove-zeroing never produces wide arcs.
 static void SmoothNavTurn(float targetYaw, float speed, QAngle &view,
                           float &fwd, float &side, float &remainingAngle,
-                          bool sourceTurn)
+                          bool allowSprint, bool isCornerOrDoorway,
+                          bool &outAllowSprint)
 {
-    float turn = fmodf(targetYaw - view.y, 360.0f);
-    if (turn > 180.0f) turn -= 360.0f;
-    if (turn < -180.0f) turn += 360.0f;
-    if (turn != turn) turn = 0.0f;
-    remainingAngle = fabsf(turn);
-
-    // Open terrain uses the proven 0.18.11 controller: face the waypoint and
-    // move directly at full speed. The gradual arc below is reserved for a
-    // BSP-confirmed doorway/choke where overshoot is the actual problem.
-    if (!sourceTurn)
-    {
-        view.y = targetYaw;
-        view.x = 0.0f;
-        fwd = speed;
-        side = 0.0f;
-        remainingAngle = 0.0f;
-        return;
-    }
-
-    // INS applies cl_anglespeedkey (0.67) to sprinting turn INPUT. Fake
-    // clients submit final angles, so we compensate with a higher rate. With
-    // vector steering the body already heads at the target, so the sprint
-    // multiplier mostly controls how fast the camera catches up.
-    bool sprintTurn = insbot_sprint.GetBool() && speed > 250.0f;
-    float turnRate = 300.0f * (sprintTurn ? 2.5f : 1.0f);
-    float maxStep = turnRate * (gpGlobals ? gpGlobals->interval_per_tick : 0.015f);
-    if (turn > maxStep) turn = maxStep;
-    else if (turn < -maxStep) turn = -maxStep;
-    view.y += turn;
+    float dt = gpGlobals ? gpGlobals->interval_per_tick : 0.015f;
+    float newYaw = view.y;
+    nav_corner::ComputeNavSteerCmd(targetYaw, view.y, speed, dt,
+                                   allowSprint, isCornerOrDoorway,
+                                   newYaw, fwd, side,
+                                   outAllowSprint, remainingAngle);
+    view.y = newYaw;
     view.x = 0.0f;
-
-    // Ease off the throttle while the remaining turn is large so the bot
-    // holds tight corners. Keep at least 70% speed so the sprint button
-    // condition (fwd > 250 at the default 400 move speed) stays satisfied
-    // through gentler turns.
-    float turnFrac = remainingAngle > 50.0f
-                   ? (remainingAngle - 50.0f) / 130.0f : 0.0f;
-    if (turnFrac > 0.3f) turnFrac = 0.3f;
-    float scale = speed * (1.0f - turnFrac);
-    // Movement follows the gradually rotating view, carving a controlled arc
-    // through the confirmed opening instead of cutting across its frame.
-    fwd = scale;
-    side = 0.0f;
 }
 
 void CInsBot::SteerRoam(float &fwd, float &side, int &buttons, QAngle &view)
@@ -1049,7 +1013,10 @@ void CInsBot::SteerRoam(float &fwd, float &side, int &buttons, QAngle &view)
     ray.Init(waist, ahead);
     enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &steerFilter, &tr);
 
-    if (tr.fraction < 1.0f)
+    bool roamBlocked = tr.startsolid || tr.allsolid
+                    || (tr.fraction < 1.0f
+                        && !nav_terrain::IsWalkableSlopeHit(tr.plane.normal.z));
+    if (roamBlocked)
     {
         // Blocked: test left/right 60 degrees from the EPISODE base heading.
         // Measuring from m_headingYaw would add another 60 degrees on every
@@ -1109,7 +1076,8 @@ void CInsBot::SteerRoam(float &fwd, float &side, int &buttons, QAngle &view)
     }
 
     SmoothNavTurn(m_headingYaw, insbot_move_speed.GetFloat(), view,
-                  fwd, side, m_navTurnAngle, false);
+                  fwd, side, m_navTurnAngle,
+                  insbot_sprint.GetBool(), false, m_navCornerAllowSprint);
 }
 
 // Escape-episode state for SteerToPoint, one entry per bot slot.
@@ -1157,7 +1125,9 @@ void CInsBot::SteerToPoint(float destYaw, float speed, float &fwd, float &side,
     Ray_t ray; trace_t tr;
     ray.Init(waist, waist + dir * 96.0f);
     enginetrace->TraceRay(ray, MASK_PLAYERSOLID, &steerFilter, &tr);
-    bool blocked = tr.startsolid || tr.allsolid || tr.fraction < 1.0f;
+    bool blocked = tr.startsolid || tr.allsolid
+                || (tr.fraction < 1.0f
+                    && !nav_terrain::IsWalkableSlopeHit(tr.plane.normal.z));
 
     if (blocked)
     {
@@ -1238,7 +1208,8 @@ void CInsBot::SteerToPoint(float destYaw, float speed, float &fwd, float &side,
         }
     }
 
-    SmoothNavTurn(m_headingYaw, speed, view, fwd, side, m_navTurnAngle, false);
+    SmoothNavTurn(m_headingYaw, speed, view, fwd, side, m_navTurnAngle,
+                  insbot_sprint.GetBool(), false, m_navCornerAllowSprint);
 }
 
 // Convert a desired world-space movement yaw into Source's view-relative
@@ -1524,6 +1495,7 @@ int CInsBot::UpdatePortalTransit(const Vector &pos, float viewYaw,
             * (180.0f / 3.14159265f),
             viewYaw, transitSpeed, fwd, side);
         if (m_crowdTransitGraceActive && insbot_sprint.GetBool()
+            && m_navCornerAllowSprint && fwd > 100.0f && fabsf(side) < 60.0f
             && !(buttons & IN_DUCK))
             buttons |= INS_IN_SPRINT;
         if (seg.entryHalf < 32.0f && distEntry < 96.0f)
@@ -3359,8 +3331,20 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
     float destDx = dest.x - pos.x, destDy = dest.y - pos.y;
     float destDistSq = destDx * destDx + destDy * destDy;
     float arrivalDz = fabsf(dest.z - pos.z);
+    bool arrivalZOk = (arrivalDz <= nav_terrain::kArrivalStrictZ);
+    if (!arrivalZOk && arrivalDz <= nav_terrain::kArrivalSlopeMaxZ && g_NavMesh.IsLoaded())
+    {
+        int curArea = CurrentArea(pos);
+        int destArea = g_NavMesh.FindArea(dest);
+        if (destArea < 0) destArea = g_NavMesh.FindNearestArea(dest);
+        bool onSameArea = (curArea >= 0 && curArea == destArea);
+        bool hasDestNavZ = (destArea >= 0);
+        float destNavZ = hasDestNavZ ? g_NavMesh.GetZ(destArea, dest.x, dest.y) : dest.z;
+        arrivalZOk = nav_terrain::IsMoveArrivalZEligible(
+            pos.z, dest.z, onSameArea, hasDestNavZ, destNavZ);
+    }
     bool arrivalEligible = m_ladderPhase == LADDER_PHASE_NONE
-                        && !m_traversingLadder && arrivalDz <= 18.0f;
+                        && !m_traversingLadder && arrivalZOk;
     if (m_moveArrivalLatched)
     {
         float tx = dest.x - m_moveArrivalTarget.x;
@@ -3371,7 +3355,7 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
             // Do not let the normal repath throttle keep an exhausted path to
             // the previous destination alive after the caller selects a new one.
             m_moveArrivalLatched = false;
-            ResetDoorwayRunway();
+            m_navDoorway.active = false;
 
             m_pathLen = 0;
             m_pathResult = BOT_PATH_NONE;
@@ -3388,6 +3372,7 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
             m_hasMoveTarget = false;
             m_haveNavDest = false;
             m_navTurnAngle = 0.0f;
+            m_navDoorway.active = false;
             return; // preserve the current tactical/view angle
         }
         else
@@ -3399,7 +3384,7 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
         m_moveArrivalTarget = dest;
         // Mark the point route complete.  If the caller changes targets next
         // frame, the target-change branch above forces an immediate fresh path.
-        ResetDoorwayRunway();
+        m_navDoorway.active = false;
 
         m_pathLen = 0;
         m_pathResult = BOT_PATH_NONE;
@@ -3469,21 +3454,27 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
             }
             moveYaw = mvYaw;
             if (m_spawnNoCollideActive || HasBodyNoCollide())
-                ResetDoorwayRunway();
+                m_navDoorway.active = false;
             else
-                ProbeUpcomingDoorwayRunway(m_doorwayRunway);
-            if (m_doorwayRunway.active && m_doorwayRunway.isImmediateEdge
-                && m_doorwayRunway.distToPortal > 60.0f
-                && m_doorwayRunway.turnAngle > 30.0f)
+                ProbeUpcomingNavDoorway(m_navDoorway);
+
+            if (m_navDoorway.active)
+                VerifyDoorwayHullClearance(m_navDoorway);
+
+            if (m_navDoorway.active && m_navDoorway.isImmediateEdge)
             {
-                if (HasDoorwayLineOfSight(pos, m_doorwayRunway.runwayPoint))
+                float apronX = m_navDoorway.center.x, apronY = m_navDoorway.center.y;
+                if (nav_corner::ComputeDoorwayApproachPoint(
+                        pos.x, pos.y,
+                        m_navDoorway.center.x, m_navDoorway.center.y,
+                        m_navDoorway.normal.x, m_navDoorway.normal.y,
+                        m_navDoorway.approachAngleDeg, m_navDoorway.distToPortal,
+                        true, apronX, apronY))
                 {
-                    immTarget = m_doorwayRunway.runwayPoint;
+                    Vector apronPt(apronX, apronY, m_navDoorway.center.z);
+                    if (HasDoorwayLineOfSight(pos, apronPt))
+                        immTarget = apronPt;
                 }
-            }
-            if (m_doorwayRunway.active)
-            {
-                VerifyDoorwayHullClearance(m_doorwayRunway);
             }
             bool ladderMove = m_pathCursor > 0
                 && TraverseLadder(m_path[m_pathCursor - 1], m_path[m_pathCursor],
@@ -3515,8 +3506,75 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
                 m_haveLastNavMoveYaw = true;
             }
             moveYaw = mvYaw;
-            // Ease off before a sharp turn only when BSP traces confirmed the
-            // current opening. Open-map NAV zigzags retain full speed.
+
+            // ---- Unified path-curvature lookahead & doorway corner control ----
+            float upcomingTurnDeg = 0.0f;
+            float upcomingTurnDist = nav_corner::kCornerLookaheadDist;
+            if (!ladderMove && !m_traversingLadder && m_pathCursor < m_pathLen)
+            {
+                nav_corner::Point2D lookPts[14];
+                int lookCount = 0;
+                lookPts[lookCount].x = m_moveTarget.x;
+                lookPts[lookCount].y = m_moveTarget.y;
+                lookCount++;
+                for (int k = m_pathCursor; k + 1 < m_pathLen && lookCount < 14; k++)
+                {
+                    Vector nextPt, nAxis; float nHalf = 0.0f;
+                    bool havePt = g_NavMesh.GetPortal(m_path[k], m_path[k + 1], nextPt);
+                    if (!havePt)
+                        havePt = g_NavMesh.GetPortalMerged(m_path[k], m_path[k + 1],
+                                                           nextPt, nAxis, nHalf);
+                    if (!havePt)
+                        havePt = GetSeparatedTransitionPortal(m_path[k], m_path[k + 1],
+                                                              nextPt, nAxis, nHalf, 0);
+                    if (!havePt)
+                    {
+                        const NavAreaData *na = g_NavMesh.Area(m_path[k + 1]);
+                        if (na) { nextPt = na->center; havePt = true; }
+                    }
+                    if (!havePt) break;
+                    lookPts[lookCount].x = nextPt.x;
+                    lookPts[lookCount].y = nextPt.y;
+                    lookCount++;
+                }
+                nav_corner::ComputePathCurvature(pos.x, pos.y, lookPts, lookCount,
+                                                 upcomingTurnDeg, upcomingTurnDist);
+            }
+
+            float nowCorner = Now();
+            bool doorwayBlockedCtx = false;
+            if (m_navDoorway.active)
+            {
+                if (m_navDoorway.isChained)
+                    doorwayBlockedCtx = true;
+                if (m_navDoorway.distToPortal < 160.0f
+                    && (m_enemyIndex != 0
+                        || (nowCorner - m_enemyLastSeen) < 3.0f
+                        || m_hearUntil > nowCorner))
+                    doorwayBlockedCtx = true;
+                if (!doorwayBlockedCtx
+                    && TeammateInDoorwayCorridor(m_navDoorway,
+                                                 engine ? engine->IndexOfEdict(m_edict) - 1 : -1))
+                    doorwayBlockedCtx = true;
+            }
+
+            nav_corner::NavCornerInput cornerIn;
+            cornerIn.curViewYaw            = view.y;
+            cornerIn.moveYaw               = mvYaw;
+            cornerIn.upcomingTurnDeg       = upcomingTurnDeg;
+            cornerIn.upcomingTurnDist      = upcomingTurnDist;
+            cornerIn.hasDoorway            = m_navDoorway.active;
+            cornerIn.doorwayDist           = m_navDoorway.active ? m_navDoorway.distToPortal : 9999.0f;
+            cornerIn.doorwayHalfSpan       = m_navDoorway.active ? m_navDoorway.halfSpan : 40.0f;
+            cornerIn.doorwayCrossTrack     = m_navDoorway.active ? m_navDoorway.crossTrack : 0.0f;
+            cornerIn.doorwayApproachAngDeg = m_navDoorway.active ? m_navDoorway.approachAngleDeg : 0.0f;
+            cornerIn.doorwayExitTurnDeg    = m_navDoorway.active ? m_navDoorway.exitTurnDeg : 0.0f;
+            cornerIn.doorwayClear          = m_navDoorway.active ? m_navDoorway.doorClear : true;
+            cornerIn.doorwayBlockedContext = doorwayBlockedCtx;
+            cornerIn.doorwaySprintCvar     = insbot_doorway_sprint.GetBool();
+
+            nav_corner::NavCornerOutput cornerOut = nav_corner::ComputeNavCornerControl(cornerIn);
+
             float navSpeed = insbot_move_speed.GetFloat();
             if (m_crowdTransitGraceActive
                 || (m_spawnNoCollideActive && !m_spawnNoCollideExpired))
@@ -3536,43 +3594,8 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
                     navSpeed *= scale;
                 }
             }
-            if (sourceTurn && !m_traversingLadder
-                && m_pathCursor + 1 < m_pathLen && m_hasMoveTarget)
-            {
-                Vector nextWp;
-                Vector nAxis; float nHalf = 0.0f;
-                bool haveNext = g_NavMesh.GetPortalMerged(m_path[m_pathCursor],
-                                                          m_path[m_pathCursor + 1],
-                                                          nextWp, nAxis, nHalf);
-                if (!haveNext)
-                    haveNext = GetSeparatedTransitionPortal(m_path[m_pathCursor],
-                                                            m_path[m_pathCursor + 1],
-                                                            nextWp, nAxis, nHalf, 0);
-                if (!haveNext)
-                {
-                    const NavAreaData *na = g_NavMesh.Area(m_path[m_pathCursor + 1]);
-                    if (na) { nextWp = na->center; haveNext = true; }
-                }
-                if (haveNext)
-                {
-                    float curYaw = atan2f(m_moveTarget.y - pos.y,
-                                          m_moveTarget.x - pos.x) * (180.0f / 3.14159265f);
-                    float nxtYaw = atan2f(nextWp.y - m_moveTarget.y,
-                                          nextWp.x - m_moveTarget.x) * (180.0f / 3.14159265f);
-                    float turnAng = fabsf(SignedAngleDiff(nxtYaw, curYaw));
-                    float distWp = sqrtf((m_moveTarget.x - pos.x) * (m_moveTarget.x - pos.x)
-                                       + (m_moveTarget.y - pos.y) * (m_moveTarget.y - pos.y));
-                    if (turnAng > 35.0f && distWp < 240.0f)
-                    {
-                        float t = (240.0f - distWp) / 240.0f;
-                        if (t < 0.0f) t = 0.0f;
-                        if (t > 1.0f) t = 1.0f;
-                        float minSpeed = turnAng > 75.0f ? 0.35f
-                                       : (turnAng > 50.0f ? 0.45f : 0.60f);
-                        navSpeed *= (1.0f - t * (1.0f - minSpeed));
-                    }
-                }
-            }
+            navSpeed *= cornerOut.speedScale;
+
             bool holdFacing = ApplyHoldFacingView(
                 ladderMove, m_traversingLadder, m_ladderPhase,
                 facingMode, facingPointUpdated, EyePos(),
@@ -3580,46 +3603,17 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
             if (!ladderMove && holdFacing)
             {
                 MoveAtWorldYaw(mvYaw, view.y, navSpeed, fwd, side);
+                m_navCornerAllowSprint = cornerOut.allowSprint
+                    && fwd > 100.0f && fabsf(side) < 60.0f;
             }
             else if (!ladderMove)
             {
+                bool isCornerOrDoor = cornerOut.brakingForCorner
+                                   || sourceTurn || m_navDoorway.active;
                 SmoothNavTurn(mvYaw, navSpeed, view,
-                              fwd, side, m_navTurnAngle, sourceTurn);
-
-                // --- Doorway runway alignment override (post-SmoothNavTurn) ---
-                if (m_doorwayRunway.active)
-                {
-                    Vector toPortal = pos - m_doorwayRunway.center;
-                    float alongNormal = toPortal.x * m_doorwayRunway.normal.x + toPortal.y * m_doorwayRunway.normal.y;
-                    if (alongNormal > 16.0f)
-                    {
-                        // Bot has passed through portal; release camera and trajectory override
-                        m_doorwayRunway.active = false;
-                    }
-                }
-
-                if (m_doorwayRunway.active && m_doorwayRunway.isImmediateEdge
-                    && m_doorwayRunway.distToPortal < 140.0f
-                    && HasDoorwayLineOfSight(pos, m_doorwayRunway.center))
-                {
-                    float doorYaw = atan2f(m_doorwayRunway.normal.y, m_doorwayRunway.normal.x) * (180.0f / 3.14159265f);
-                    float turnDiff = SignedAngleDiff(doorYaw, view.y);
-                    float maxStep = 360.0f * (gpGlobals ? gpGlobals->interval_per_tick : 0.015f);
-                    if (turnDiff > maxStep) turnDiff = maxStep;
-                    else if (turnDiff < -maxStep) turnDiff = -maxStep;
-                    view.y = fmodf(view.y + turnDiff + 360.0f, 360.0f);
-                    view.x = 0.0f;
-
-                    Vector toBot = pos - m_doorwayRunway.center;
-                    float crossTrackError = toBot.x * (-m_doorwayRunway.normal.y) + toBot.y * (m_doorwayRunway.normal.x);
-
-                    float strafe = -crossTrackError * 4.0f;
-                    if (strafe > 55.0f) strafe = 55.0f;
-                    if (strafe < -55.0f) strafe = -55.0f;
-
-                    fwd = navSpeed;
-                    side = strafe;
-                }
+                              fwd, side, m_navTurnAngle,
+                              cornerOut.allowSprint && insbot_sprint.GetBool(),
+                              isCornerOrDoor, m_navCornerAllowSprint);
             }
 
             const NavAreaData *cur = g_NavMesh.Area(m_path[m_pathCursor]);
@@ -3662,7 +3656,7 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
         }
         else
         {
-            ResetDoorwayRunway();
+            m_navDoorway.active = false;
             // no path found (or already in dest area): walk straight at it,
             // but only when the endpoint itself is off-mesh or NAV state is
             // neutral. A valid start+goal with no directed route is

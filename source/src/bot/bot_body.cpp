@@ -932,7 +932,7 @@ void CInsBot::AbandonStuckObjective(const Vector &pos, float now)
     m_bestDist = 3.4e38f;
     m_navDestChanged = false;
     if (g_NavMesh.IsLoaded()) m_goalArea = g_NavMesh.RandomArea();
-    ResetDoorwayRunway();
+    m_navDoorway.active = false;
 
     m_pathLen = 0;
     m_pathResult = BOT_PATH_NONE;

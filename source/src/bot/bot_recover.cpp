@@ -256,16 +256,10 @@ bool CInsBot::FindSafeTeleportSpot(int fromArea, int destArea,
 
 // NavBot-style rescue. A body-recovery session owns its cached edge so an
 // unrelated periodic repath cannot shadow the doorway it is still clearing.
-void CInsBot::ResetDoorwayRunway()
-{
-    memset(&m_doorwayRunway, 0, sizeof(m_doorwayRunway));
-    m_doorwayApexBrakingUntil = 0.0f;
-}
-
 void CInsBot::OnRelocated(const char *reason)
 {
     InsBots_ResetPortalTransitSlot((int)(this - g_Bots.m_bots));
-    ResetDoorwayRunway();
+    m_navDoorway.active = false;
     m_bestDist = 3.4e38f;
 
     m_pathLen = 0;

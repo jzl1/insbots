@@ -472,7 +472,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
         if (distToLeader > 80.0f)
         {
             MoveToward(leaderPos, fwd, side, buttons, view);
-            if (fwd > 100.0f && !m_traversingLadder && (!m_doorwayRunway.active || m_doorwayRunway.doorClear))
+            if (fwd > 100.0f && fabsf(side) < 60.0f && !m_traversingLadder && m_navCornerAllowSprint)
                 buttons |= INS_IN_SPRINT;
         }
         else
@@ -506,7 +506,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
         if (distToSlot > 40.0f)
         {
             MoveToward(slotPos, fwd, side, buttons, view);
-            if (distToSlot > 160.0f && fwd > 100.0f && !m_traversingLadder && (!m_doorwayRunway.active || m_doorwayRunway.doorClear))
+            if (distToSlot > 160.0f && fwd > 100.0f && fabsf(side) < 60.0f && !m_traversingLadder && m_navCornerAllowSprint)
                 buttons |= INS_IN_SPRINT;
         }
         else
@@ -793,7 +793,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
             }
         }
 
-        if (distToSlot > (slotDist * 1.3f) && (fabsf(fwd) > 50.0f || fabsf(side) > 50.0f) && !m_traversingLadder && !(buttons & IN_DUCK) && (!m_doorwayRunway.active || m_doorwayRunway.doorClear))
+        if (distToSlot > (slotDist * 1.3f) && fwd > 100.0f && fabsf(side) < 60.0f && !m_traversingLadder && !(buttons & IN_DUCK) && m_navCornerAllowSprint)
             buttons |= INS_IN_SPRINT;
         else if (distToSlot < 120.0f && (fabsf(fwd) > 0.0f || fabsf(side) > 0.0f))
         {
@@ -1133,7 +1133,7 @@ void CInsBot::Think(bool simulating)
             }
             m_customizationPending = false;
             m_curAngles = m_info->GetAbsAngles();
-            ResetDoorwayRunway();
+            m_navDoorway.active = false;
 
             m_pathLen = 0;
             m_pathResult = BOT_PATH_NONE;
