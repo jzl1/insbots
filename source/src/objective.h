@@ -74,6 +74,10 @@ public:
     int  PickGoal(int team, const Vector &botPos, int curGoal, float aggression, int spread, int avoid,
                   bool forceCapture = false) const;
 
+    // Frontline friendly objective for overwatch defense when a team owns all
+    // capturable objectives (e.g. Push defenders where PickGoal returns PICK_ADVANCE).
+    int  FrontlineDefendObjective(int team) const;
+
     // is this objective essentially one team's spawn zone? (skip as a goal)
     bool IsSpawnZone(int objIdx, int team) const;
 

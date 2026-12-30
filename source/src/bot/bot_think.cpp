@@ -2319,6 +2319,99 @@ void CInsBot::ThinkAlive()
                 m_objRepick = now + frand(6.0f, 10.0f);
             }
 
+            // Objective-specific sniper overwatch. Runs before PICK_ADVANCE so
+            // defending snipers on Push maps (where defenders own all points
+            // and PickGoal returns PICK_ADVANCE) still overwatch the frontline
+            // friendly objective instead of charging into enemy spawn.
+            bool overwatchActive = false;
+            bool overwatchEnabled = insbot_sniper_overwatch.GetBool();
+            if (m_haveSniperSpot && !overwatchEnabled)
+            {
+                AbandonSniperPerch(now, false);
+            }
+            int owObj = (m_objGoal >= 0) ? m_objGoal : g_Objectives.FrontlineDefendObjective(myTeam);
+            if (m_haveSniperSpot && (owObj < 0 || captureCommitted))
+            {
+                AbandonSniperPerch(now, false);
+            }
+            if (!captureCommitted && HasSniperLoadout() && overwatchEnabled
+                && owObj >= 0 && (m_haveSniperSpot || now > m_sniperRelocateTime))
+            {
+                if (m_haveSniperSpot
+                    && (m_sniperObj != owObj || m_sniperTeam != myTeam))
+                    AbandonSniperPerch(now, false);
+                if (!m_haveSniperSpot && now > m_sniperRelocateTime)
+                {
+                    if (g_Bots.AssignSniperPerch(this, myTeam, owObj, now))
+                        m_haveHoldSpot = false;
+                    else
+                        m_sniperRelocateTime = now + frand(1.5f, 3.0f);
+                }
+                if (m_haveSniperSpot)
+                {
+                    bool atPerch = AtSniperPerch(pos);
+                    sniper_ow::PerchStepAction step = sniper_ow::DecidePerchStep(
+                        atPerch, m_sniperArrived, now,
+                        m_sniperTransitDeadline, m_sniperHoldUntil);
+                    if (step == sniper_ow::PERCH_STEP_ABANDON_TRANSIT)
+                    {
+                        AbandonSniperPerch(now, true);
+                    }
+                    else if (step == sniper_ow::PERCH_STEP_ABANDON_HOLD)
+                    {
+                        AbandonSniperPerch(now, false);
+                    }
+                    else if (step == sniper_ow::PERCH_STEP_HOLD)
+                    {
+                        if (!m_sniperArrived)
+                        {
+                            m_sniperArrived = true;
+                            float minTime = insbot_sniper_perch_time_min.GetFloat();
+                            float maxTime = insbot_sniper_perch_time_max.GetFloat();
+                            m_sniperHoldUntil = sniper_ow::HoldDeadline(
+                                now, minTime, maxTime, frand(0.0f, 1.0f));
+                            m_headingYaw = m_sniperYawCenter;
+                            m_nextHeadingChange = now + frand(1.5f, 4.0f);
+                            BotDbg("[insbots] %s arrived at sniper perch obj=%d\n",
+                                   m_name, m_sniperObj);
+                        }
+                        // Halt and use the posture whose firing origin
+                        // passed the objective/approach LOS tests.
+                        fwd = 0; side = 0;
+                        if (m_sniperStance == SNIPER_STANCE_CROUCH
+                            || (m_sniperHasSillCover
+                                && (m_reloadUntil > now
+                                    || now < m_suppressedUntil)))
+                            buttons |= IN_DUCK;
+                        if (now >= m_nextHeadingChange)
+                        {
+                            m_nextHeadingChange = now + frand(1.5f, 4.0f);
+                            float half = m_sniperYawHalfSpan;
+                            m_headingYaw = m_sniperYawCenter
+                                         + (half > 0.0f ? frand(-half, half) : 0.0f);
+                        }
+                        view.y = m_headingYaw;
+                        Vector aimEye = pos + Vector(0, 0, (buttons & IN_DUCK) ? 36.0f : 58.0f);
+                        Vector aimDelta = m_sniperAimTarget - aimEye;
+                        float aimHyp = sqrtf(aimDelta.x * aimDelta.x + aimDelta.y * aimDelta.y);
+                        float aimPitch = (aimHyp > 1.0f)
+                            ? -atan2f(aimDelta.z, aimHyp) * (180.0f / 3.14159265f)
+                            : 0.0f;
+                        if (aimPitch > 35.0f) aimPitch = 35.0f;
+                        else if (aimPitch < -35.0f) aimPitch = -35.0f;
+                        view.x = aimPitch;
+                        overwatchActive = true;
+                    }
+                    else
+                    {
+                        MoveToward(m_sniperSpot, fwd, side, buttons, view);
+                        overwatchActive = true;
+                    }
+                }
+            }
+            if (overwatchActive)
+                goto overwatch_done;
+
             if (m_objGoal == PICK_ADVANCE)
             {
                 // Nothing left to capture or hold: push into enemy territory and
@@ -2373,85 +2466,6 @@ void CInsBot::ThinkAlive()
                 // (only if this bot actually carries a smoke - verified on switch)
                 MaybeSmokeObjective(now, op, sqrtf(distSq), myTeam);
                 MaybeM203Objective(now, op, sqrtf(distSq), myTeam);
-
-                // Objective-specific sniper overwatch. Candidate discovery is
-                // cached and trace-budgeted by the roster; while a cache is
-                // still warming (or contains no valid perch), normal objective
-                // movement continues without blocking the bot.
-                bool overwatchActive = false;
-                bool overwatchEnabled = insbot_sniper_overwatch.GetBool();
-                if (m_haveSniperSpot && !overwatchEnabled)
-                {
-                    AbandonSniperPerch(now, false);
-                }
-                if (!captureCommitted && HasSniperLoadout() && overwatchEnabled
-                    && now > m_sniperRelocateTime)
-                {
-                    if (m_haveSniperSpot
-                        && (m_sniperObj != m_objGoal || m_sniperTeam != myTeam))
-                        AbandonSniperPerch(now, false);
-                    if (!m_haveSniperSpot)
-                    {
-                        if (g_Bots.AssignSniperPerch(this, myTeam, m_objGoal, now))
-                            m_haveHoldSpot = false;
-                        else
-                            m_sniperRelocateTime = now + frand(1.5f, 3.0f);
-                    }
-                    if (m_haveSniperSpot)
-                    {
-                        if (!m_sniperArrived)
-                        {
-                            if (now >= m_sniperTransitDeadline)
-                            {
-                                AbandonSniperPerch(now, true);
-                            }
-                            else
-                            {
-                                MoveToward(m_sniperSpot, fwd, side, buttons, view);
-                                overwatchActive = true;
-                            }
-                        }
-                        if (m_haveSniperSpot && AtSniperPerch(pos))
-                        {
-                            if (!m_sniperArrived)
-                            {
-                                m_sniperArrived = true;
-                                float minTime = insbot_sniper_perch_time_min.GetFloat();
-                                float maxTime = insbot_sniper_perch_time_max.GetFloat();
-                                m_sniperHoldUntil = sniper_ow::HoldDeadline(
-                                    now, minTime, maxTime, frand(0.0f, 1.0f));
-                                BotDbg("[insbots] %s arrived at sniper perch obj=%d\n",
-                                       m_name, m_sniperObj);
-                            }
-                            if (now >= m_sniperHoldUntil)
-                            {
-                                AbandonSniperPerch(now, false);
-                            }
-                            else
-                            {
-                                // Halt and use the posture whose firing origin
-                                // passed the objective/approach LOS tests.
-                                fwd = 0; side = 0;
-                                if (m_sniperStance == SNIPER_STANCE_CROUCH
-                                    || (m_sniperHasSillCover
-                                        && (m_reloadUntil > now
-                                            || now < m_suppressedUntil)))
-                                    buttons |= IN_DUCK;
-                                if (now >= m_nextHeadingChange)
-                                {
-                                    m_nextHeadingChange = now + frand(1.5f, 4.0f);
-                                    float half = m_sniperYawHalfSpan;
-                                    m_headingYaw = m_sniperYawCenter
-                                                 + (half > 0.0f ? frand(-half, half) : 0.0f);
-                                }
-                                view.y = m_headingYaw; view.x = 0;
-                                overwatchActive = true;
-                            }
-                        }
-                    }
-                }
-                if (overwatchActive)
-                    goto overwatch_done;
 
                 if (insideObjective)
                 {
@@ -2635,13 +2649,19 @@ void CInsBot::ThinkAlive()
             SteerRoam(fwd, side, buttons, view);
         }
 
+overwatch_done:
         // occasional reload when completely calm (never during covering fire —
-        // the combat block above owns empty-mag reloads while the order is up)
+        // the combat block above owns empty-mag reloads while the order is up).
+        // Placed at overwatch_done so stationed snipers can top off between fights.
         const bool coverFireActive = IsSquadFollower() && m_squadOrder == SQUAD_ORDER_SUPPRESS;
-        if (now >= m_nextReloadTime)
+        const bool sniperCalmReload = m_haveSniperSpot && AtSniperPerch(pos)
+                                   && (now - m_enemyLastSeen > 4.0f)
+                                   && m_reloadUntil <= now;
+        if (now >= m_nextReloadTime || sniperCalmReload)
         {
-            m_nextReloadTime = now + frand(30.0f, 60.0f);
-            if (now - m_enemyLastSeen > 8.0f && m_reloadUntil <= now)
+            if (now >= m_nextReloadTime)
+                m_nextReloadTime = now + frand(30.0f, 60.0f);
+            if ((now - m_enemyLastSeen > 8.0f || sniperCalmReload) && m_reloadUntil <= now)
             {
                 const WeaponProfile *wp = (const WeaponProfile *)m_wp;
                 int mag = GetMagSize();
@@ -2680,7 +2700,6 @@ void CInsBot::ThinkAlive()
         }
     }
 
-overwatch_done:
     // ---------------- doors ----------------
     // Moving and a door is in the way: press +use to open it. Edge-triggered
     // with a re-press interval, since holding use does nothing extra and the

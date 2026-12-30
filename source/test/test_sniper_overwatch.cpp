@@ -268,6 +268,95 @@ static void Test_AssignmentScore()
           "assignment score subtracts path cost");
 }
 
+static void Test_CandidateBuckets()
+{
+    int nearB = sniper_ow::CandidateBucket(800.0f, 0.0f, 800.0f, 8);
+    int farB  = sniper_ow::CandidateBucket(1800.0f, 0.0f, 1800.0f, 8);
+    Check(nearB != farB, "near and far spots in same sector use distinct buckets");
+    Check((nearB >> 1) == (farB >> 1), "near and far spots share the same compass sector");
+    Check((nearB & 1) == 0 && (farB & 1) == 1, "band bit separates <1200u from >=1200u");
+}
+
+static void Test_RouteCostAndPhysicalDist()
+{
+    Check(sniper_ow::RouteCostAcceptable(2200.0f, 9500.0f),
+          "A*-penalized ladder/jump route cost stays acceptable");
+    Check(!sniper_ow::RouteCostAcceptable(8001.0f, 8001.0f),
+          "straight distance over 8000u is rejected");
+    Check(!sniper_ow::RouteCostAcceptable(1000.0f, -1.0f),
+          "unreachable negative path cost is rejected");
+    Check(!sniper_ow::RouteCostAcceptable(1000.0f, 500000.0f),
+          "broken-link penalized route is rejected");
+    Check(Near(sniper_ow::CappedRankCost(2000.0f, 9500.0f), 3500.0f),
+          "rank cost caps A* penalty inflation above straight distance");
+    Check(Near(sniper_ow::CappedRankCost(2000.0f, 2400.0f), 2400.0f),
+          "uninflated path cost is preserved");
+    Check(sniper_ow::PhysicalRouteAcceptable(8999.0f),
+          "physical route under 9000u is acceptable");
+    Check(!sniper_ow::PhysicalRouteAcceptable(9001.0f),
+          "physical route over 9000u is rejected");
+}
+
+static void Test_VisibilityPolicy()
+{
+    Check(sniper_ow::VisibilityAcceptable(1, 1),
+          "single useful approach/edge ray is accepted for tight urban lanes");
+    Check(!sniper_ow::VisibilityAcceptable(1, 0),
+          "center-only ray without useful lane is rejected");
+    Check(!sniper_ow::VisibilityAcceptable(0, 0),
+          "zero visible rays is rejected");
+    Check(sniper_ow::VisibilityScoreBonus(2, 1) > sniper_ow::VisibilityScoreBonus(1, 1),
+          "multi-ray overlook strictly outranks single-ray lane");
+}
+
+static void Test_RouteOverlap3D()
+{
+    sniper_ow::Box3D upperFloor = { 0.0f, 0.0f, 200.0f, 100.0f, 100.0f, 272.0f };
+    sniper_ow::Box3D groundObj  = { 10.0f, 10.0f, 0.0f, 90.0f, 90.0f, 120.0f };
+    sniper_ow::Box3D groundPath = { 0.0f, 0.0f, 0.0f, 100.0f, 100.0f, 72.0f };
+    Check(!sniper_ow::AabbOverlaps3D(upperFloor, groundObj),
+          "upper floor route does not overlap ground objective");
+    Check(sniper_ow::AabbOverlaps3D(groundPath, groundObj),
+          "same-floor route overlaps ground objective");
+
+    sniper_ow::Box3D pathHigh[1] = { upperFloor };
+    sniper_ow::Box3D pathLow[1]  = { groundPath };
+    sniper_ow::Box3D objs[1]     = { groundObj };
+    bool skip[1] = { false };
+    Check(!sniper_ow::PathOverlapsAnyBox3D(pathHigh, 1, objs, skip, 1),
+          "rooftop route above enemy objective is allowed");
+    Check(sniper_ow::PathOverlapsAnyBox3D(pathLow, 1, objs, skip, 1),
+          "ground route through enemy objective is rejected");
+    skip[0] = true;
+    Check(!sniper_ow::PathOverlapsAnyBox3D(pathLow, 1, objs, skip, 1),
+          "friendly objective is skipped in 3D overlap");
+}
+
+static void Test_DecidePerchStep()
+{
+    Check(sniper_ow::DecidePerchStep(false, false, 10.0f, 30.0f, 0.0f)
+              == sniper_ow::PERCH_STEP_MOVE,
+          "en route before transit deadline keeps moving");
+    Check(sniper_ow::DecidePerchStep(false, false, 30.0f, 30.0f, 0.0f)
+              == sniper_ow::PERCH_STEP_ABANDON_TRANSIT,
+          "en route at transit deadline abandons perch");
+    Check(sniper_ow::DecidePerchStep(true, false, 35.0f, 30.0f, 0.0f)
+              == sniper_ow::PERCH_STEP_HOLD,
+          "reaching perch aperture transitions to hold");
+    Check(sniper_ow::DecidePerchStep(true, true, 50.0f, 30.0f, 80.0f)
+              == sniper_ow::PERCH_STEP_HOLD,
+          "arrived sniper at perch holds until deadline");
+    Check(sniper_ow::DecidePerchStep(true, true, 80.0f, 30.0f, 80.0f)
+              == sniper_ow::PERCH_STEP_ABANDON_HOLD,
+          "arrived sniper at perch abandons when hold expires");
+    Check(sniper_ow::DecidePerchStep(false, true, 50.0f, 30.0f, 80.0f)
+              == sniper_ow::PERCH_STEP_MOVE,
+          "displaced arrived sniper walks back to perch");
+    Check(sniper_ow::DecidePerchStep(false, true, 80.0f, 30.0f, 80.0f)
+              == sniper_ow::PERCH_STEP_ABANDON_HOLD,
+          "displaced arrived sniper abandons once hold expires");
+}
+
 int main()
 {
     Test_CandidateSectors();
@@ -281,6 +370,11 @@ int main()
     Test_RouteOverlap();
     Test_HoldSupport();
     Test_AssignmentScore();
+    Test_CandidateBuckets();
+    Test_RouteCostAndPhysicalDist();
+    Test_VisibilityPolicy();
+    Test_RouteOverlap3D();
+    Test_DecidePerchStep();
 
     printf("sniper overwatch unit tests\n");
     printf("passed: %d  failed: %d\n", g_pass, g_fail);

@@ -869,6 +869,44 @@ int CObjectives::PickGoal(int team, const Vector &botPos, int curGoal, float agg
     return PICK_ADVANCE;
 }
 
+int CObjectives::FrontlineDefendObjective(int team) const
+{
+    if (m_count == 0 || team < 1 || team > 2) return -1;
+    if (m_homeSamples[team] == 0) return -1;
+
+    int frnd[INSOBJ_MAX], nf = 0;
+    for (int i = 0; i < m_count; i++)
+    {
+        if (IsSpawnZone(i, team)) continue;
+        if (Relation(i, team) > 0) frnd[nf++] = i;
+    }
+    if (nf == 0) return -1;
+
+    if (m_ordered && insbot_push_order.GetBool())
+    {
+        int candOrder[INSOBJ_MAX];
+        bool candElig[INSOBJ_MAX];
+        for (int k = 0; k < nf; k++)
+        {
+            candOrder[k] = m_objs[frnd[k]].orderId;
+            candElig[k] = true;
+        }
+        int pick = InsLowestOrderIndex(candOrder, candElig, nf);
+        if (pick >= 0) return frnd[pick];
+    }
+
+    int def1 = -1;
+    float d1 = -3.4e38f;
+    for (int k = 0; k < nf; k++)
+    {
+        int i = frnd[k];
+        float t = AxisT(m_objs[i].center);
+        float depth = (team == 1) ? t : 1.0f - t;
+        if (depth > d1) { d1 = depth; def1 = i; }
+    }
+    return def1;
+}
+
 bool CObjectives::PushTarget(int team, const Vector &from, Vector &out) const
 {
     int enemy = (team == 1) ? 2 : 1;

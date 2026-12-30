@@ -875,11 +875,19 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
     }
     cache.friendlyOwned = (g_Objectives.Relation(obj, team) > 0);
 
+    int objectiveArea = g_NavMesh.FindNearestArea(op->center);
+    int objectiveComponent = g_NavMesh.ComponentForArea(objectiveArea);
+    const NavAreaData *objNavArea = g_NavMesh.Area(objectiveArea);
+
     Vector enemyHome = SniperEnemyHome(team, op);
     // Precompute the 8 overwatch target rays once per objective cache instead
     // of running 3x FindNearestArea inside every candidate evaluation.
     {
-        float targetZ = op->minZ + 45.0f;
+        float floorZ = op->minZ;
+        if (objNavArea && objNavArea->center.z >= op->minZ - 16.0f
+            && objNavArea->center.z <= op->maxZ)
+            floorZ = objNavArea->center.z;
+        float targetZ = floorZ + 45.0f;
         cache.targets[0] = Vector(op->center.x, op->center.y, targetZ);
         cache.targets[1] = Vector(op->minX + 24.0f, op->center.y, targetZ);
         cache.targets[2] = Vector(op->maxX - 24.0f, op->center.y, targetZ);
@@ -904,14 +912,13 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
         cache.targetCount = 8;
     }
 
-    int objectiveArea = g_NavMesh.FindNearestArea(op->center);
-    int objectiveComponent = g_NavMesh.ComponentForArea(objectiveArea);
     const int kSectorCount = 8;
-    const int kPerSector = INSBOT_SNIPER_PENDING / kSectorCount;
-    int pendingSector[INSBOT_SNIPER_PENDING];
-    int sectorCount[kSectorCount] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    int sectorWorst[kSectorCount];
-    for (int s = 0; s < kSectorCount; s++) sectorWorst[s] = -1;
+    const int kBucketCount = kSectorCount * 2;
+    const int kPerBucket = INSBOT_SNIPER_PENDING / kBucketCount;
+    int pendingBucket[INSBOT_SNIPER_PENDING];
+    int bucketCount[kBucketCount];
+    int bucketWorst[kBucketCount];
+    for (int s = 0; s < kBucketCount; s++) { bucketCount[s] = 0; bucketWorst[s] = -1; }
     const float kMinDistSq = 500.0f * 500.0f;
     const float kMaxDistSq = 3300.0f * 3300.0f;
     for (int i = 0; i < g_NavMesh.GetTotalSniperSpotCount(); i++)
@@ -957,12 +964,12 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
         if (spot->flags & SNIPER_SPOT_EDGE) score += 1.0f;
         if (area && area->connCount <= 3) score += 4.0f;
 
-        int sector = sniper_ow::CandidateSector(dx, dy, kSectorCount);
+        int bucket = sniper_ow::CandidateBucket(dx, dy, distance, kSectorCount);
 
         bool duplicate = false;
         for (int p = 0; p < cache.pendingCount; p++)
         {
-            if (pendingSector[p] != sector) continue;
+            if ((pendingBucket[p] >> 1) != (bucket >> 1)) continue;
             float qx = cache.pending[p].pos.x - candidatePos.x;
             float qy = cache.pending[p].pos.y - candidatePos.y;
             if (qx * qx + qy * qy < 32.0f * 32.0f)
@@ -970,20 +977,21 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
                 duplicate = true;
                 if (score > cache.pending[p].cheapScore)
                 {
+                    int pb = pendingBucket[p];
                     cache.pending[p].pos = candidatePos;
                     cache.pending[p].areaIdx = spot->areaIdx;
                     cache.pending[p].cheapScore = score;
                     cache.pending[p].flags = spot->flags;
-                    if (sectorWorst[sector] == p)
+                    if (bucketWorst[pb] == p)
                     {
                         int worst = -1;
                         for (int q = 0; q < cache.pendingCount; q++)
-                            if (pendingSector[q] == sector
+                            if (pendingBucket[q] == pb
                                 && (worst < 0
                                     || cache.pending[q].cheapScore
                                        < cache.pending[worst].cheapScore))
                                 worst = q;
-                        sectorWorst[sector] = worst;
+                        bucketWorst[pb] = worst;
                     }
                 }
                 break;
@@ -992,34 +1000,34 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
         if (duplicate) continue;
 
         int dst = -1;
-        if (sectorCount[sector] < kPerSector)
+        if (bucketCount[bucket] < kPerBucket)
         {
             dst = cache.pendingCount++;
-            pendingSector[dst] = sector;
-            sectorCount[sector]++;
-            if (sectorWorst[sector] < 0
-                || score < cache.pending[sectorWorst[sector]].cheapScore)
-                sectorWorst[sector] = dst;
+            pendingBucket[dst] = bucket;
+            bucketCount[bucket]++;
+            if (bucketWorst[bucket] < 0
+                || score < cache.pending[bucketWorst[bucket]].cheapScore)
+                bucketWorst[bucket] = dst;
         }
         else
         {
-            dst = sectorWorst[sector];
+            dst = bucketWorst[bucket];
             if (dst < 0 || score <= cache.pending[dst].cheapScore) continue;
         }
         cache.pending[dst].pos = candidatePos;
         cache.pending[dst].areaIdx = spot->areaIdx;
         cache.pending[dst].cheapScore = score;
         cache.pending[dst].flags = spot->flags;
-        if (sectorCount[sector] >= kPerSector)
+        if (bucketCount[bucket] >= kPerBucket)
         {
             int worst = -1;
             for (int q = 0; q < cache.pendingCount; q++)
-                if (pendingSector[q] == sector
+                if (pendingBucket[q] == bucket
                     && (worst < 0
                         || cache.pending[q].cheapScore
                            < cache.pending[worst].cheapScore))
                     worst = q;
-            sectorWorst[sector] = worst;
+            bucketWorst[bucket] = worst;
         }
     }
     cache.built = true;
@@ -1043,7 +1051,7 @@ static bool SniperHullClear(const Vector &pos, float height)
     // Nav Z can sit a unit or two above the collision floor. Start the hull
     // at step height so the ground brush cannot report the whole player solid,
     // while keeping the top of the tested volume at the requested height.
-    const float footClearance = 8.0f;
+    const float footClearance = sniper_ow::kHullFootClearance;
     float testHeight = height > footClearance ? height - footClearance : 0.0f;
     ray.Init(pos + Vector(0, 0, footClearance),
              pos + Vector(0, 0, footClearance),
@@ -1153,8 +1161,8 @@ bool CBotRoster::EvaluateSniperCandidate(int team, int obj,
                 preferredUseful = true;
             }
         }
-        if (visible >= 2 && useful >= 1 && (visible > bestVisible
-            || (visible == bestVisible && stance == 0)))
+        if (sniper_ow::VisibilityAcceptable(visible, useful)
+            && (visible > bestVisible || (visible == bestVisible && stance == 0)))
         {
             bestVisible = visible;
             bestUseful = useful;
@@ -1224,7 +1232,9 @@ bool CBotRoster::EvaluateSniperCandidate(int team, int obj,
     out.hasSillCover = hasSillCover;
     out.yawCenter = arc.centerDeg;
     out.yawHalfSpan = clampedHalfSpan;
-    out.score = candidate.cheapScore + bestVisible * 9.0f + bestUseful * 2.0f + coverScore;
+    out.score = candidate.cheapScore
+              + sniper_ow::VisibilityScoreBonus(bestVisible, bestUseful)
+              + coverScore;
     rejectStage = 0;
     return true;
 }
@@ -1232,7 +1242,7 @@ bool CBotRoster::EvaluateSniperCandidate(int team, int obj,
 void CBotRoster::UpdateSniperCaches(float now)
 {
     if (!g_NavMesh.IsLoaded() || g_Objectives.Count() <= 0) return;
-    int budget = 3;
+    int budget = 6;
     for (int searched = 0; searched < 2 * INSBOT_SNIPER_OBJECTIVES && budget > 0; searched++)
     {
         int team = m_sniperCacheTeamCursor;
@@ -1353,21 +1363,25 @@ static bool SniperPathClearsObjectives(const int *path, int pathLen, int team)
 {
     if (pathLen > INSBOT_MAX_PATH * 4) return false;
 
-    sniper_ow::Box2D pathBoxes[INSBOT_MAX_PATH * 4];
+    sniper_ow::Box3D pathBoxes[INSBOT_MAX_PATH * 4];
     int pathCount = 0;
     for (int i = 0; i < pathLen; i++)
     {
         const NavAreaData *area = g_NavMesh.Area(path[i]);
         if (!area) continue;
+        float areaLoZ = area->lo.z < area->hi.z ? area->lo.z : area->hi.z;
+        float areaHiZ = area->lo.z > area->hi.z ? area->lo.z : area->hi.z;
         pathBoxes[pathCount].loX = area->lo.x;
         pathBoxes[pathCount].loY = area->lo.y;
+        pathBoxes[pathCount].loZ = areaLoZ - 16.0f;
         pathBoxes[pathCount].hiX = area->hi.x;
         pathBoxes[pathCount].hiY = area->hi.y;
+        pathBoxes[pathCount].hiZ = areaHiZ + 72.0f;
         pathCount++;
     }
     if (pathCount == 0) return false;
 
-    sniper_ow::Box2D objectiveBoxes[INSBOT_SNIPER_OBJECTIVES];
+    sniper_ow::Box3D objectiveBoxes[INSBOT_SNIPER_OBJECTIVES];
     bool skipObjective[INSBOT_SNIPER_OBJECTIVES];
     int objectiveCount = g_Objectives.Count();
     if (objectiveCount > INSBOT_SNIPER_OBJECTIVES)
@@ -1380,13 +1394,15 @@ static bool SniperPathClearsObjectives(const int *path, int pathLen, int team)
         if (skipObjective[o]) continue;
         objectiveBoxes[o].loX = op->minX;
         objectiveBoxes[o].loY = op->minY;
+        objectiveBoxes[o].loZ = op->minZ;
         objectiveBoxes[o].hiX = op->maxX;
         objectiveBoxes[o].hiY = op->maxY;
+        objectiveBoxes[o].hiZ = op->maxZ;
     }
 
-    return !sniper_ow::PathOverlapsAnyBox(pathBoxes, pathCount,
-                                         objectiveBoxes, skipObjective,
-                                         objectiveCount);
+    return !sniper_ow::PathOverlapsAnyBox3D(pathBoxes, pathCount,
+                                           objectiveBoxes, skipObjective,
+                                           objectiveCount);
 }
 
 bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
@@ -1427,14 +1443,16 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
                     now, bot->m_compromisedPerchUntil))
                 continue;
             float dx = perch.pos.x - botPos.x, dy = perch.pos.y - botPos.y, dz = perch.pos.z - botPos.z;
-            if (dx * dx + dy * dy + dz * dz > 6000.0f * 6000.0f) continue;
+            float straightDist = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (straightDist > sniper_ow::kMaxStraightDist) continue;
             float pathCost = g_NavMesh.GetPathCost(botArea, perch.areaIdx, 0);
-            if (pathCost < 0.0f || pathCost > 6000.0f) continue;
+            if (!sniper_ow::RouteCostAcceptable(straightDist, pathCost)) continue;
+            float rankCost = sniper_ow::CappedRankCost(straightDist, pathCost);
             unsigned int hash = (unsigned int)(bot->m_ordinal + 1) * 2654435761u
                               ^ (unsigned int)(i + 17) * 2246822519u;
             float jitter = (float)(hash % 1000) * 0.004f;
-            float score = sniper_ow::AssignmentScore(perch.score, jitter, pathCost);
-            if (score > bestScore) { bestScore = score; best = i; costs[i] = pathCost; }
+            float score = sniper_ow::AssignmentScore(perch.score, jitter, rankCost);
+            if (score > bestScore) { bestScore = score; best = i; costs[i] = rankCost; }
         }
         if (best < 0) return false;
 
@@ -1446,11 +1464,26 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
                                       path, INSBOT_MAX_PATH * 4,
                                       bot->m_pathSeed, &truncated);
         g_navDangerEnabled = false;
+        float physDist = 0.0f;
+        if (pathLen > 0)
+        {
+            const NavAreaData *prevArea = g_NavMesh.Area(path[0]);
+            if (prevArea) physDist += (prevArea->center - botPos).Length();
+            for (int p = 1; p < pathLen; p++)
+            {
+                const NavAreaData *curArea = g_NavMesh.Area(path[p]);
+                if (prevArea && curArea)
+                    physDist += (curArea->center - prevArea->center).Length();
+                prevArea = curArea;
+            }
+            if (prevArea) physDist += (cache.best[best].pos - prevArea->center).Length();
+        }
         bool clearsObjectives = pathLen > 0 && !truncated
+                             && sniper_ow::PhysicalRouteAcceptable(physDist)
                              && SniperPathClearsObjectives(path, pathLen, team);
         if (clearsObjectives)
         {
-            chosenCost = costs[best];
+            chosenCost = physDist;
             break;
         }
         tried[best] = true;
