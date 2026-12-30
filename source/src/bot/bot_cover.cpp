@@ -24,6 +24,7 @@
 #include "profile.h"
 #include "dm_compat.h"
 #include "bot_internal.h"
+#include "tactical_geometry_math.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
@@ -36,6 +37,8 @@ extern CfgVar                insbot_cover_dist_weight;
 extern CfgVar                insbot_cover_advance_penalty;
 extern CfgVar                insbot_cover_min_score;
 extern CfgVar                insbot_cover_formation_bonus;
+extern CfgVar                insbot_cover_height_bonus;
+extern CfgVar                insbot_cover_max_up_z;
 extern CfgVar                insbot_intel_time;
 extern CfgVar                insbot_debug;
 
@@ -103,7 +106,7 @@ float CInsBot::EvaluateCover(const CoverPoint &cp, const Vector &threatPos) cons
     return -60.0f;                                        // exposed from this bearing
 }
 
-bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow, float maxDistOverride)
+bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow, float maxDistOverride, bool aggressiveMode, bool hurtMode)
 {
     INSPROF_SCOPE(INSPROF_COVER_CHOOSE);
     if (!g_Bots.m_coverPoints || g_Bots.CoverCount() <= 0) return false;
@@ -152,6 +155,11 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     float advP = insbot_cover_advance_penalty.GetFloat();
     float minScore = insbot_cover_min_score.GetFloat();
     float formBonus = insbot_cover_formation_bonus.GetFloat();
+    float heightBonusMax = insbot_cover_height_bonus.GetFloat();
+    if (heightBonusMax < 0.0f) heightBonusMax = 0.0f;
+    float maxUpZ = insbot_cover_max_up_z.GetFloat();
+    if (maxUpZ < COVER_MAX_Z_DIFF) maxUpZ = COVER_MAX_Z_DIFF;
+    if (maxUpZ > 240.0f) maxUpZ = 240.0f;
 
     // Hoist squad leader position outside the candidate loop.
     bool hasLeaderPos = false;
@@ -197,7 +205,7 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
         const CoverPoint *ocp = g_Bots.CoverAt(ob.m_ownedCoverIdx);
         if (!ocp) continue;
         float odz = ocp->pos.z - pos.z;
-        if (odz > COVER_MAX_Z_DIFF + 64.0f || odz < -(COVER_MAX_Z_DIFF + 64.0f)) continue;
+        if (odz > maxUpZ + 64.0f || odz < -(COVER_MAX_Z_DIFF + 64.0f)) continue;
         float odx = ocp->pos.x - pos.x, ody = ocp->pos.y - pos.y;
         if (odx * odx + ody * ody <= maxOccRSq)
             occPos[occCount++] = ocp->pos;
@@ -209,7 +217,7 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
         {
             if (occCount >= 128) return;
             float odz = tp.z - pos.z;
-            if (odz > COVER_MAX_Z_DIFF + 64.0f || odz < -(COVER_MAX_Z_DIFF + 64.0f)) return;
+            if (odz > maxUpZ + 64.0f || odz < -(COVER_MAX_Z_DIFF + 64.0f)) return;
             float odx = tp.x - pos.x, ody = tp.y - pos.y;
             if (odx * odx + ody * ody > maxOccRSq) return;
             // Avoid double-penalizing a bot already standing on its owned cover spot.
@@ -252,14 +260,20 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     }
 
     // O(1) nav component check rejects disconnected islands/rooftops immediately.
+    int myArea = -1;
     int myComp = -1;
     if (g_NavMesh.IsLoaded())
     {
-        int myArea = CurrentArea(pos);
+        myArea = CurrentArea(pos);
         if (myArea >= 0) myComp = g_NavMesh.ComponentForArea(myArea);
     }
+    // Only allow upward floor/berm climbs when we can verify same nav component.
+    const float effMaxUpZ = (myComp >= 0) ? maxUpZ : COVER_MAX_Z_DIFF;
 
     const bool hasPrimary = (primaryThreat.x != 0.0f || primaryThreat.y != 0.0f || primaryThreat.z != 0.0f);
+    const float effMaxDownZ = hasPrimary
+        ? tactical_geo::CoverEffectiveDownZ(pos.z, primaryThreat.z, aggressiveMode, hurtMode, COVER_MAX_Z_DIFF)
+        : COVER_MAX_Z_DIFF;
     const float myT = hasPrimary ? xyd(pos, primaryThreat) : 0.0f;
     const float advThresh = myT - 48.0f;
     const float advThreshSq = (hasPrimary && advThresh > 0.0f) ? (advThresh * advThresh) : -1.0f;
@@ -267,9 +281,15 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     const float kCrowdRejectSq = 32.0f * 32.0f;
     const float kCrowdPenaltySq = 48.0f * 48.0f;
     const float kCrowdPenalty = 50.0f;
+    const float maxElevBonus = (hasPrimary && heightBonusMax > 0.0f)
+                             ? (heightBonusMax * (aggressiveMode ? 1.15f : 0.75f))
+                             : 0.0f;
+    const float maxGeoBonus = (hasPrimary && aggressiveMode)
+                            ? (tactical_geo::kCoverLowSillBonus + tactical_geo::kCoverLateralFlankBonus)
+                            : 0.0f;
     const float maxExtraBonus = ((tierW > 0.0f) ? (tierW * 3.0f) : 0.0f)
                               + ((hasLeaderPos && formBonus > 0.0f) ? formBonus : 0.0f)
-                              + kHysteresisBonus;
+                              + kHysteresisBonus + maxElevBonus + maxGeoBonus;
 
     float bestScore = minScore;
     int bestIdx = -1;
@@ -281,19 +301,28 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
         const CoverPoint &cp = pts[ci];
         const Vector &candPos = cp.pos;
 
-        // Vertical floor gate: prevent picking upstairs/downstairs points through floors.
+        // Asymmetric vertical gate: tight downward drops (72u), upward climbs
+        // up to effMaxUpZ (default 160u) when on the same nav component so bots
+        // can take nearby stairs/ramps/berms for high ground.
         float dz = candPos.z - pos.z;
-        if (dz > COVER_MAX_Z_DIFF || dz < -COVER_MAX_Z_DIFF) return;
+        if (!tactical_geo::CoverZDeltaAllowed(dz, effMaxDownZ, effMaxUpZ)) return;
 
         float dx = candPos.x - pos.x;
         float dy = candPos.y - pos.y;
         float dSq = dx * dx + dy * dy + dz * dz;
         if (dSq > effRSq) return;
 
-        if (myComp >= 0 && cp.areaIdx >= 0)
+        if (myComp >= 0)
         {
-            int cComp = g_NavMesh.ComponentForArea(cp.areaIdx);
-            if (cComp >= 0 && cComp != myComp) return;
+            if (cp.areaIdx >= 0)
+            {
+                int cComp = g_NavMesh.ComponentForArea(cp.areaIdx);
+                if (cComp >= 0 && cComp != myComp) return;
+            }
+            else if (dz > COVER_MAX_Z_DIFF)
+            {
+                return;
+            }
         }
 
         if (CoverAvoidActive(m_avoidCoverIdx, m_avoidCoverUntil, COVER_AVOID_SLOTS, ci, now))
@@ -333,7 +362,7 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
             if (tx * tx + ty * ty < advThreshSq) worst -= advP;
         }
         worst += tierW * (float)cp.tier;
-        if (cp.isLowOnly) worst -= 15.0f;
+        if (cp.isLowOnly && !aggressiveMode) worst -= 15.0f;
         if (ci == myOwnedIdx) worst += kHysteresisBonus;
         if (hasLeaderPos)
         {
@@ -342,12 +371,27 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
             if (lx * lx + ly * ly < distLeaderToMeSq)
                 worst += formBonus;
         }
+        if (hasPrimary)
+        {
+            worst += tactical_geo::CoverElevationBonus(
+                pos.z, candPos.z, primaryThreat.z, heightBonusMax, aggressiveMode);
+            if (aggressiveMode)
+            {
+                int primarySec = CoverSectorFor(candPos, primaryThreat);
+                worst += tactical_geo::CoverFiringGeometryBonus(
+                    true, cp.isLowOnly != 0, cp.blockMask, cp.crouchMask,
+                    primarySec, COVER_SECTORS,
+                    pos.x, pos.y, candPos.x, candPos.y,
+                    primaryThreat.x, primaryThreat.y);
+            }
+        }
 
         // Upper-bound prune BEFORE sqrtf and de-crowding loop.
         if (worst <= bestScore) return;
 
         float dMeCand = sqrtf(dSq);
-        worst -= distW * dMeCand;
+        float climbExtra = (dz > 24.0f) ? (dz * 0.45f) : 0.0f;
+        worst -= distW * (dMeCand + climbExtra);
         if (worst <= bestScore) return;
 
         // De-crowd: avoid stacking on adjacent sample points next to another bot.
@@ -402,6 +446,28 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     const CoverPoint *bp = g_Bots.CoverAt(bestIdx);
     if (!bp) return false;
 
+    // On elevated geometry (roof/balcony), reject a cover spot on an adjacent
+    // roof whose nav path requires dropping off the current roof and climbing
+    // back up.
+    if (hasPrimary && !hurtMode
+        && tactical_geo::HasHighGroundOverThreat(pos.z, primaryThreat.z)
+        && myArea >= 0 && bp->areaIdx >= 0 && bp->areaIdx != myArea
+        && g_NavMesh.IsLoaded())
+    {
+        int cPath[64];
+        bool trunc = false;
+        int cLen = g_NavMesh.BuildPath(myArea, bp->areaIdx, cPath, 64, 0, &trunc);
+        if (cLen <= 0 || trunc) return false;
+        float pathZ[64];
+        for (int k = 0; k < cLen; k++)
+        {
+            const NavAreaData *pa = g_NavMesh.Area(cPath[k]);
+            pathZ[k] = pa ? pa->center.z : pos.z;
+        }
+        if (tactical_geo::PathDropsOffHighGround(pos.z, pathZ, cLen, 48.0f))
+            return false;
+    }
+
     if (!g_Bots.m_coverOwnerSlot || !g_Bots.m_coverOwnedSince) return false;
 
     outSpot = bp->pos;
@@ -416,8 +482,10 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
         m_ownedCoverIdx = bestIdx;
     }
 
-    if (insbot_debug.GetBool()) BotDbg("[insbots] %s COVER chose idx=%d tier=%d low=%u score=%.1f dist=%.0f\n",
-        m_name, bestIdx, outTier, bp->isLowOnly, bestScore, bestDist);
+    if (insbot_debug.GetBool()) BotDbg("[insbots] %s COVER chose idx=%d tier=%d low=%u score=%.1f dist=%.0f dz=%.0f elev=%.0f agg=%d\n",
+        m_name, bestIdx, outTier, bp->isLowOnly, bestScore, bestDist,
+        bp->pos.z - pos.z, hasPrimary ? (bp->pos.z - primaryThreat.z) : 0.0f,
+        aggressiveMode ? 1 : 0);
     return true;
 }
 

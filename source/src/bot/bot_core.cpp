@@ -23,6 +23,7 @@
 #include "objective.h"
 #include "bot_internal.h"
 #include "sniper_overwatch.h"
+#include "tactical_geometry_math.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
 extern IVEngineServer       *engine;
@@ -65,6 +66,14 @@ void CInsBot::ResetDefaults()
     m_ladderFromArea = m_ladderToArea = -1;
     m_sniperArea = -1;
     m_sniperObj = -1;
+    m_overwatchRole = 0;
+    m_sniperArrivedAt = 0.0f;
+    m_flankObj = -1;
+    m_flankLane = 0;
+    m_flankStageActive = false;
+    m_flankStageDone = false;
+    m_flankRouteBiasActive = false;
+    m_flankBiasSide = 0.0f;
     m_ownedCoverIdx = -1;
     m_nextExposedCheck = 0.0f;
     m_lastExposed = true;
@@ -112,6 +121,49 @@ bool CInsBot::HasSniperLoadout() const
     return strstr(primary, "sniper") != 0;
 }
 
+bool CInsBot::HasSupportLoadout() const
+{
+    const char *primary = m_primaryWeaponName[0] ? m_primaryWeaponName : m_wpName;
+    if (!primary || !primary[0]) return false;
+    const WeaponProfile *wp = WeaponFind(primary);
+    return wp && wp->combatClass == WC_LMG;
+}
+
+bool CInsBot::HasRifleOverwatchLoadout() const
+{
+    if (HasSniperLoadout() || HasSupportLoadout()) return false;
+    const char *primary = m_primaryWeaponName[0] ? m_primaryWeaponName : m_wpName;
+    if (!primary || !primary[0]) return false;
+    const WeaponProfile *wp = WeaponFind(primary);
+    if (!wp) return false;
+    if (wp->combatClass != WC_RIFLE) return false;
+    if (wp->flags & (WF_SNIPER | WF_SHOTGUN | WF_LAUNCHER)) return false;
+    return true;
+}
+
+int CInsBot::GetOverwatchRole() const
+{
+    if (HasSniperLoadout()) return tactical_geo::OW_ROLE_SNIPER;
+    if (HasSupportLoadout()) return tactical_geo::OW_ROLE_SUPPORT;
+    if (HasRifleOverwatchLoadout()) return tactical_geo::OW_ROLE_RIFLEMAN;
+    return tactical_geo::OW_ROLE_NONE;
+}
+
+void CInsBot::ClearFlankState()
+{
+    m_flankObj = -1;
+    m_flankLane = (unsigned char)tactical_geo::LANE_DIRECT;
+    m_flankStageActive = false;
+    m_flankStageDone = false;
+    m_flankAnchor = Vector(0, 0, 0);
+    m_flankEntry = Vector(0, 0, 0);
+    m_flankStartTime = 0.0f;
+    m_flankRouteBiasActive = false;
+    m_flankBiasOrigin = Vector(0, 0, 0);
+    m_flankBiasGoal = Vector(0, 0, 0);
+    m_flankBiasSide = 0.0f;
+}
+
 bool CInsBot::AtSniperPerch(const Vector &pos) const
 {
     if (!m_haveSniperSpot) return false;
@@ -138,6 +190,8 @@ void CInsBot::ClearSniperPerchState()
     m_sniperKills = 0;
     m_sniperStance = SNIPER_STANCE_NONE;
     m_sniperHoldUntil = 0.0f;
+    m_sniperArrivedAt = 0.0f;
+    m_overwatchRole = 0;
     m_sniperHearingDetour = false;
     m_sniperHearingReturnTime = 0.0f;
     if (hadSniperHearingDetour) m_hearUntil = 0.0f;

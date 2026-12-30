@@ -177,6 +177,10 @@ CfgVar insbot_capture_defend_range("capture_defend_range", "1000", "enemy distan
 CfgVar insbot_capture_percent("capture_percent", "15", "percent of the alive team reserved as objective capturers (set to the map's reqpercent)");
 CfgVar insbot_danger_avoid("danger_avoid", "0", "A* penalty per nav area inside an active firefight for capture-committed bots (0=off)");
 CfgVar insbot_danger_radius("danger_radius", "450", "radius around an actively-engaging bot treated as a danger zone for capture-committed routing (u)");
+CfgVar insbot_flank_routes("flank_routes", "1", "split non-capture attackers across direct/left/right flank routes (0=off)");
+CfgVar insbot_flank_lateral("flank_lateral", "520", "target lateral offset (units) for flank staging anchors");
+CfgVar insbot_flank_corridor_bias("flank_corridor_bias", "40", "A* corridor cost bias per edge steering flankers onto parallel streets/alleys");
+CfgVar insbot_flank_danger_avoid("flank_danger_avoid", "2200", "A* penalty per nav area inside an active firefight for flanking bots (0=off)");
 CfgVar insbot_stuck_time("stuck_time", "1.0", "no-progress seconds before body-grace or broken-link recovery starts");
 CfgVar insbot_stuck_dist("stuck_dist", "16", "inches of progress toward the next waypoint that counts as moving");
 CfgVar insbot_unstuck_teleport("unstuck_teleport", "1", "NavBot-style last resort: warp a hopelessly-stuck bot onto its next path node (0=off)");
@@ -223,6 +227,11 @@ CfgVar insbot_sniper_overwatch("sniper_overwatch", "1", "allow sniper-class bots
 CfgVar insbot_sniper_relocate_kills("sniper_relocate_kills", "10", "confirmed kills from one perch before a sniper relocates (0=disable kill trigger)");
 CfgVar insbot_sniper_perch_time_min("sniper_perch_time_min", "45", "minimum seconds a sniper holds a validated perch");
 CfgVar insbot_sniper_perch_time_max("sniper_perch_time_max", "75", "maximum seconds a sniper holds a validated perch");
+CfgVar insbot_tactical_overwatch("tactical_overwatch", "1", "allow LMG/support and capped riflemen to occupy mid-range high-ground overwatch perches (0=off)");
+CfgVar insbot_tactical_overwatch_rifle_cap("tactical_overwatch_rifle_cap", "2", "max overwatch riflemen per team per objective");
+CfgVar insbot_tactical_perch_time_min("tactical_perch_time_min", "20", "minimum seconds a non-sniper holds an elevated overwatch perch");
+CfgVar insbot_tactical_perch_time_max("tactical_perch_time_max", "35", "maximum seconds a non-sniper holds an elevated overwatch perch");
+CfgVar insbot_tactical_quiet_push("tactical_quiet_push", "13", "seconds with no enemy contact before an attacking overwatch LMG/rifleman leaves its perch to push");
 CfgVar insbot_ironsights("ironsights", "1", "raise ironsights while engaging beyond 300u (see ads_mode for the input mechanism)");
 CfgVar insbot_quota("quota", "0", "auto-maintain this many bots (0=manual)");
 CfgVar insbot_reserve("reserve", "2", "keep this many free slots open for human players");
@@ -277,6 +286,8 @@ CfgVar insbot_cover_max_reach("cover_max_reach", "500", "max acceptable travel d
 CfgVar insbot_cover_ray_len("cover_ray_len", "100", "load-time raycast length for directional occlusion tests");
 CfgVar insbot_cover_ray_cutoff("cover_ray_cutoff", "90", "load-time block-distance cutoff per direction");CfgVar insbot_cover_formation_bonus("cover_formation_bonus", "25", "scoring bonus for cover points closer to squad leader");
 CfgVar insbot_cover_health("cover_health", "40", "health at/below which a threatened bot breaks contact and seeks cover");
+CfgVar insbot_cover_height_bonus("cover_height_bonus", "35", "scoring bonus for combat cover elevated above the active threat (0=off)");
+CfgVar insbot_cover_max_up_z("cover_max_up_z", "160", "max upward Z climb (units) when selecting elevated combat cover on the same nav component");
 CfgVar insbot_learn_persist("learn_persist", "1", "save learned bad nav links to addons/insbots_learn_<map>.txt and restore them on map load");
 CfgVar insbot_sprint("sprint", "1", "hold sprint (IN_ALT2) while moving with no enemy contact; game stamina rules apply");
 CfgVar insbot_avoid_jump("avoid_jump", "4000", "A* penalty for nav areas flagged JUMP - bots route around jumps when a flat path exists (0=don't avoid)");

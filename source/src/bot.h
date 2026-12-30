@@ -14,8 +14,9 @@ struct ObjPoint;
 #define INSBOT_MAX_PATH 512
 #define INSBOT_COMBAT_CLASS_COUNT 7
 #define INSBOT_SNIPER_OBJECTIVES 24
-#define INSBOT_SNIPER_PENDING 256
+#define INSBOT_SNIPER_PENDING 288
 #define INSBOT_SNIPER_BEST 16
+#define INSBOT_TACTICAL_BEST 16
 
 enum SniperStance
 {
@@ -69,6 +70,8 @@ struct SniperObjectiveCache
     int targetCount;
     SniperPendingCandidate pending[INSBOT_SNIPER_PENDING];
     SniperPerch best[INSBOT_SNIPER_BEST];
+    int tacticalBestCount;
+    SniperPerch tacticalBest[INSBOT_TACTICAL_BEST];
 };
 
 // ============================================================================
@@ -373,6 +376,10 @@ public:
     const char     *GetWeaponName() const { return m_wpName[0] ? m_wpName : (m_info ? m_info->GetWeaponName() : "unknown"); }
     bool            IsSniper() const;
     bool            HasSniperLoadout() const;
+    bool            HasSupportLoadout() const;
+    bool            HasRifleOverwatchLoadout() const;
+    int             GetOverwatchRole() const;
+    void            ClearFlankState();
     bool            AtSniperPerch(const Vector &pos) const;
     void            AbandonSniperPerch(float now, bool compromised);
     float           GetFireAccum() const { return m_fireAccum; }
@@ -386,7 +393,7 @@ public:
     bool            IsAvoiding(int obj, float now) const { return m_avoidObj == obj && now < m_avoidUntil; }
     int             CurrentArea(const Vector &pos) const; // per-frame cached FindArea
     void            OnDMKillRefill();
-    void            ResetDMObjectiveState() { m_captureObj = -1; m_objGoal = -1; m_haveHoldSpot = false; if (m_haveSniperSpot) ClearSniperPerchState(); }
+    void            ResetDMObjectiveState() { m_captureObj = -1; m_objGoal = -1; m_haveHoldSpot = false; ClearFlankState(); if (m_haveSniperSpot) ClearSniperPerchState(); }
     bool            HasSquadLeader() const { return m_squadLeaderIndex > 0; }
 
 private:
@@ -614,7 +621,22 @@ private:
     float  m_compromisedPerchUntil;
     bool   m_sniperHearingDetour; // left a held perch for a bounded footstep search
     float  m_sniperHearingReturnTime; // hard deadline; audible footsteps cannot extend it
-    float  m_sniperHoldUntil;  // isolated perch tenure timer (45-75s)
+    float  m_sniperHoldUntil;  // isolated perch tenure timer (45-75s sniper, 20-35s tactical)
+    float  m_sniperArrivedAt;  // arrival timestamp for attacking tactical quiet-push check
+    unsigned char m_overwatchRole; // tactical_geo::OverwatchRole
+
+    // Multi-route assault flanking state
+    int    m_flankObj;
+    unsigned char m_flankLane;
+    bool   m_flankStageActive;
+    bool   m_flankStageDone;
+    Vector m_flankAnchor;
+    Vector m_flankEntry;
+    float  m_flankStartTime;
+    bool   m_flankRouteBiasActive;
+    Vector m_flankBiasOrigin;
+    Vector m_flankBiasGoal;
+    float  m_flankBiasSide;
 
     // hearing / footstep investigation
     Vector m_hearTarget;       // last known origin of heard enemy movement
@@ -947,7 +969,7 @@ bool   m_chosenCoverIsLow;  // true if accepted cover is low-only (crate/sandbag
     bool  FindCover(const Vector &threat, Vector &out) const; // nearby spot hidden from threat
     bool  IsPositionExposed(const Vector &myPos, const Vector &threatPos) const;
 float EvaluateCover(const CoverPoint &cp, const Vector &threatPos) const;
-bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow = 0, float maxDistOverride = 0.0f);
+bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow = 0, float maxDistOverride = 0.0f, bool aggressiveMode = false, bool hurtMode = false);
     void  AbandonCoverSpot(float now, bool blacklist = true, float cooldown = 10.0f);
     void  OnArrivedAtCover(const Vector &pos);
     void  ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd, float &side,
@@ -1101,6 +1123,9 @@ public:
     void     RequestSniperCache(int team, int obj);
     void     UpdateSniperCaches(float now);
     bool     AssignSniperPerch(CInsBot *bot, int team, int obj, float now);
+    bool     AssignOverwatchPerch(CInsBot *bot, int team, int obj, int role, float now);
+    int      CountTacticalOverwatchBots(int team, int obj, int role, const CInsBot *exclude = 0) const;
+    bool     ObjectiveContestSummary(int team, int obj, bool &enemyInside, int &friendlyInside) const;
 
 // ---- Cover Point Database (take-cover overhaul v2) ----
 void     BuildCoverDatabase();
@@ -1192,9 +1217,13 @@ private:
     void     BuildSniperCacheCandidates(int team, int obj, SniperObjectiveCache &cache);
     bool     EvaluateSniperCandidate(int team, int obj,
                                      const SniperPendingCandidate &candidate,
-                                     SniperPerch &out, int &rejectStage);
+                                     SniperPerch &out, int &rejectStage,
+                                     bool *outSniperOk = 0,
+                                     bool *outTacticalOk = 0,
+                                     float *outTacticalScore = 0);
     bool     IsSniperPerchReserved(const CInsBot *requester, int team,
-                                   const Vector &pos) const;
+                                   const Vector &pos,
+                                   float minSpacing = 288.0f) const;
 };
 
 extern void UpdateSmokeGrenades();

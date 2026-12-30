@@ -31,6 +31,7 @@
 #include "profile.h"
 #include "bot_internal.h"
 #include "sniper_overwatch.h"
+#include "tactical_geometry_math.h"
 #include "dm_compat.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
@@ -44,6 +45,8 @@ extern CfgVar                insbot_capture_percent;
 extern CfgVar                insbot_cover_ray_cutoff;
 extern CfgVar                insbot_cover_ray_len;
 extern CfgVar                insbot_danger_radius;
+extern CfgVar                insbot_flank_danger_avoid;
+extern CfgVar                insbot_tactical_overwatch_rifle_cap;
 extern CfgVar                insbot_draw;
 extern CfgVar                insbot_draw_team;
 extern CfgVar                insbot_freeze;
@@ -802,7 +805,7 @@ void CBotRoster::ResetSniperCaches()
             cache.built = false;
             cache.ready = false;
             cache.pendingCount = cache.pendingCursor = 0;
-            cache.bestCount = cache.accepted = cache.rejected = 0;
+            cache.bestCount = cache.tacticalBestCount = cache.accepted = cache.rejected = 0;
             cache.rejectedHull = cache.rejectedVisibility = 0;
             cache.rejectedCover = cache.rejectedInvalid = 0;
             cache.hasHomeSnapshot = false;
@@ -851,7 +854,7 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
     cache.built = false;
     cache.ready = false;
     cache.pendingCount = cache.pendingCursor = 0;
-    cache.bestCount = cache.accepted = cache.rejected = 0;
+    cache.bestCount = cache.tacticalBestCount = cache.accepted = cache.rejected = 0;
     cache.rejectedHull = cache.rejectedVisibility = 0;
     cache.rejectedCover = cache.rejectedInvalid = 0;
     cache.hasHomeSnapshot = false;
@@ -913,13 +916,14 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
     }
 
     const int kSectorCount = 8;
-    const int kBucketCount = kSectorCount * 2;
+    const int kBandCount = 3;
+    const int kBucketCount = kSectorCount * kBandCount;
     const int kPerBucket = INSBOT_SNIPER_PENDING / kBucketCount;
     int pendingBucket[INSBOT_SNIPER_PENDING];
     int bucketCount[kBucketCount];
     int bucketWorst[kBucketCount];
     for (int s = 0; s < kBucketCount; s++) { bucketCount[s] = 0; bucketWorst[s] = -1; }
-    const float kMinDistSq = 500.0f * 500.0f;
+    const float kMinDistSq = tactical_geo::kTacticalMinDist * tactical_geo::kTacticalMinDist;
     const float kMaxDistSq = 3300.0f * 3300.0f;
     for (int i = 0; i < g_NavMesh.GetTotalSniperSpotCount(); i++)
     {
@@ -942,8 +946,9 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
         if (!frontline.allowed) continue;
 
         float distance = sqrtf(distSq);
-        float range = sniper_ow::RangeScore(distance);
-        if (range < 0.0f) continue;
+        float sniperRange = sniper_ow::RangeScore(distance);
+        float tacRange = tactical_geo::TacticalRangeScore(distance);
+        if (sniperRange < 0.0f && tacRange < 0.0f) continue;
 
         Vector candidatePos(spot->pos.x, spot->pos.y,
                             g_NavMesh.GetZ(spot->areaIdx,
@@ -951,25 +956,43 @@ void CBotRoster::BuildSniperCacheCandidates(int team, int obj,
 
         const NavAreaData *area = g_NavMesh.Area(spot->areaIdx);
         float elevation = candidatePos.z - op->minZ;
-        float score = range * 60.0f + frontline.bonus;
-        if (elevation > 0.0f)
+        float sniperCheap = -1e9f;
+        if (sniperRange >= 0.0f)
         {
-            if (elevation > 400.0f) elevation = 400.0f;
-            score += elevation * 0.035f;
+            sniperCheap = sniperRange * 60.0f + frontline.bonus;
+            if (elevation > 0.0f)
+            {
+                float clampedElev = elevation > 400.0f ? 400.0f : elevation;
+                sniperCheap += clampedElev * 0.035f;
+            }
+            if (spot->flags & SNIPER_SPOT_IDEAL) sniperCheap += 30.0f;
+            else if (spot->flags & SNIPER_SPOT_GOOD) sniperCheap += 20.0f;
+            else if (spot->flags & SNIPER_SPOT_IN_COVER) sniperCheap += 8.0f;
+            if (spot->flags & SNIPER_SPOT_CORNER) sniperCheap += 3.0f;
+            if (spot->flags & SNIPER_SPOT_EDGE) sniperCheap += 1.0f;
+            if (area && area->connCount <= 3) sniperCheap += 4.0f;
         }
-        if (spot->flags & SNIPER_SPOT_IDEAL) score += 30.0f;
-        else if (spot->flags & SNIPER_SPOT_GOOD) score += 20.0f;
-        else if (spot->flags & SNIPER_SPOT_IN_COVER) score += 8.0f;
-        if (spot->flags & SNIPER_SPOT_CORNER) score += 3.0f;
-        if (spot->flags & SNIPER_SPOT_EDGE) score += 1.0f;
-        if (area && area->connCount <= 3) score += 4.0f;
+        float tacCheap = -1e9f;
+        if (tacRange >= 0.0f)
+        {
+            tacCheap = tacRange * 50.0f + frontline.bonus
+                     + tactical_geo::TacticalElevationBonus(elevation);
+            if (spot->flags & SNIPER_SPOT_IDEAL) tacCheap += 12.0f;
+            else if (spot->flags & SNIPER_SPOT_GOOD) tacCheap += 8.0f;
+            else if (spot->flags & SNIPER_SPOT_IN_COVER) tacCheap += 6.0f;
+            if (area && area->connCount <= 3) tacCheap += 3.0f;
+        }
+        int band = tactical_geo::StratifiedBandForDistance(distance);
+        float score = (band == 0) ? tacCheap
+                    : ((band == 2) ? sniperCheap
+                                   : (sniperCheap > tacCheap ? sniperCheap : tacCheap));
 
-        int bucket = sniper_ow::CandidateBucket(dx, dy, distance, kSectorCount);
+        int bucket = tactical_geo::StratifiedCandidateBucket(dx, dy, distance, kSectorCount);
 
         bool duplicate = false;
         for (int p = 0; p < cache.pendingCount; p++)
         {
-            if ((pendingBucket[p] >> 1) != (bucket >> 1)) continue;
+            if ((pendingBucket[p] / kBandCount) != (bucket / kBandCount)) continue;
             float qx = cache.pending[p].pos.x - candidatePos.x;
             float qy = cache.pending[p].pos.y - candidatePos.y;
             if (qx * qx + qy * qy < 32.0f * 32.0f)
@@ -1088,8 +1111,14 @@ public:
 
 bool CBotRoster::EvaluateSniperCandidate(int team, int obj,
                                          const SniperPendingCandidate &candidate,
-                                         SniperPerch &out, int &rejectStage)
+                                         SniperPerch &out, int &rejectStage,
+                                         bool *outSniperOk,
+                                         bool *outTacticalOk,
+                                         float *outTacticalScore)
 {
+    if (outSniperOk) *outSniperOk = false;
+    if (outTacticalOk) *outTacticalOk = false;
+    if (outTacticalScore) *outTacticalScore = -1e9f;
     rejectStage = 4;
     const ObjPoint *op = g_Objectives.Get(obj);
     if (!op || !enginetrace) return false;
@@ -1223,6 +1252,45 @@ bool CBotRoster::EvaluateSniperCandidate(int team, int obj,
         probe, candidate.pos.x, candidate.pos.y, candidate.pos.z,
         bestEyeHeight, arc.centerDeg, arc.halfSpanDeg);
 
+    float visBonus = sniper_ow::VisibilityScoreBonus(bestVisible, bestUseful);
+    float distXY = xyd(candidate.pos, op->center);
+    float sniperRange = sniper_ow::RangeScore(distXY);
+    float tacRange = tactical_geo::TacticalRangeScore(distXY);
+    Vector enemyHome = SniperEnemyHome(team, op);
+    sniper_ow::FrontlineRule frontline = sniper_ow::EvaluateFrontline(
+        candidate.pos.x, candidate.pos.y,
+        op->center.x, op->center.y,
+        enemyHome.x, enemyHome.y,
+        cache.friendlyOwned);
+    const NavAreaData *candArea = g_NavMesh.Area(candidate.areaIdx);
+    float elevation = candidate.pos.z - op->minZ;
+
+    float sniperScore = -1e9f;
+    bool sniperOk = (sniperRange >= 0.0f);
+    if (sniperOk)
+    {
+        sniperScore = sniperRange * 60.0f + frontline.bonus;
+        if (elevation > 0.0f)
+        {
+            float clampedElev = elevation > 400.0f ? 400.0f : elevation;
+            sniperScore += clampedElev * 0.035f;
+        }
+        if (candidate.flags & SNIPER_SPOT_IDEAL) sniperScore += 30.0f;
+        else if (candidate.flags & SNIPER_SPOT_GOOD) sniperScore += 20.0f;
+        else if (candidate.flags & SNIPER_SPOT_IN_COVER) sniperScore += 8.0f;
+        if (candidate.flags & SNIPER_SPOT_CORNER) sniperScore += 3.0f;
+        if (candidate.flags & SNIPER_SPOT_EDGE) sniperScore += 1.0f;
+        if (candArea && candArea->connCount <= 3) sniperScore += 4.0f;
+        sniperScore += visBonus + coverScore;
+    }
+
+    bool tacOk = (tacRange >= 0.0f);
+    float tacScore = tacOk
+        ? tactical_geo::TacticalPerchScore(
+              distXY, elevation, frontline.bonus, visBonus, coverScore,
+              hasSillCover, candidate.flags, candArea ? candArea->connCount : 0)
+        : -1e9f;
+
     out.pos = candidate.pos;
     out.aimTarget = bestTarget;
     out.areaIdx = candidate.areaIdx;
@@ -1232,11 +1300,12 @@ bool CBotRoster::EvaluateSniperCandidate(int team, int obj,
     out.hasSillCover = hasSillCover;
     out.yawCenter = arc.centerDeg;
     out.yawHalfSpan = clampedHalfSpan;
-    out.score = candidate.cheapScore
-              + sniper_ow::VisibilityScoreBonus(bestVisible, bestUseful)
-              + coverScore;
+    out.score = sniperOk ? sniperScore : tacScore;
+    if (outSniperOk) *outSniperOk = sniperOk;
+    if (outTacticalOk) *outTacticalOk = tacOk;
+    if (outTacticalScore) *outTacticalScore = tacScore;
     rejectStage = 0;
-    return true;
+    return sniperOk || tacOk;
 }
 
 void CBotRoster::UpdateSniperCaches(float now)
@@ -1282,7 +1351,7 @@ void CBotRoster::UpdateSniperCaches(float now)
                 cache.ready = false;
                 cache.hasHomeSnapshot = false;
                 cache.pendingCount = cache.pendingCursor = 0;
-                cache.bestCount = cache.accepted = cache.rejected = 0;
+                cache.bestCount = cache.tacticalBestCount = cache.accepted = cache.rejected = 0;
                 cache.rejectedHull = cache.rejectedVisibility = 0;
                 cache.rejectedCover = cache.rejectedInvalid = 0;
             }
@@ -1306,18 +1375,39 @@ void CBotRoster::UpdateSniperCaches(float now)
         {
             SniperPerch perch;
             int rejectStage = 0;
+            bool sniperOk = false;
+            bool tacOk = false;
+            float tacScore = -1e9f;
             if (EvaluateSniperCandidate(team, obj, cache.pending[cache.pendingCursor],
-                                        perch, rejectStage))
+                                        perch, rejectStage,
+                                        &sniperOk, &tacOk, &tacScore))
             {
                 cache.accepted++;
-                int insert = 0;
-                while (insert < cache.bestCount && cache.best[insert].score >= perch.score) insert++;
-                if (insert < INSBOT_SNIPER_BEST)
+                if (sniperOk)
                 {
-                    int end = cache.bestCount < INSBOT_SNIPER_BEST ? cache.bestCount : INSBOT_SNIPER_BEST - 1;
-                    for (int k = end; k > insert; k--) cache.best[k] = cache.best[k - 1];
-                    cache.best[insert] = perch;
-                    if (cache.bestCount < INSBOT_SNIPER_BEST) cache.bestCount++;
+                    int insert = 0;
+                    while (insert < cache.bestCount && cache.best[insert].score >= perch.score) insert++;
+                    if (insert < INSBOT_SNIPER_BEST)
+                    {
+                        int end = cache.bestCount < INSBOT_SNIPER_BEST ? cache.bestCount : INSBOT_SNIPER_BEST - 1;
+                        for (int k = end; k > insert; k--) cache.best[k] = cache.best[k - 1];
+                        cache.best[insert] = perch;
+                        if (cache.bestCount < INSBOT_SNIPER_BEST) cache.bestCount++;
+                    }
+                }
+                if (tacOk)
+                {
+                    SniperPerch tacPerch = perch;
+                    tacPerch.score = tacScore;
+                    int insert = 0;
+                    while (insert < cache.tacticalBestCount && cache.tacticalBest[insert].score >= tacPerch.score) insert++;
+                    if (insert < INSBOT_TACTICAL_BEST)
+                    {
+                        int end = cache.tacticalBestCount < INSBOT_TACTICAL_BEST ? cache.tacticalBestCount : INSBOT_TACTICAL_BEST - 1;
+                        for (int k = end; k > insert; k--) cache.tacticalBest[k] = cache.tacticalBest[k - 1];
+                        cache.tacticalBest[insert] = tacPerch;
+                        if (cache.tacticalBestCount < INSBOT_TACTICAL_BEST) cache.tacticalBestCount++;
+                    }
                 }
             }
             else
@@ -1333,9 +1423,10 @@ void CBotRoster::UpdateSniperCaches(float now)
         if (cache.pendingCursor >= cache.pendingCount)
         {
             cache.ready = true;
-            BotDbg("[insbots] sniper cache team=%d obj=%d candidates=%d accepted=%d best=%d"
+            BotDbg("[insbots] overwatch cache team=%d obj=%d candidates=%d accepted=%d best=%d tacBest=%d"
                    " reject[hull=%d vis=%d cover=%d invalid=%d]\n",
                    team, obj, cache.pendingCount, cache.accepted, cache.bestCount,
+                   cache.tacticalBestCount,
                    cache.rejectedHull, cache.rejectedVisibility,
                    cache.rejectedCover, cache.rejectedInvalid);
         }
@@ -1343,8 +1434,9 @@ void CBotRoster::UpdateSniperCaches(float now)
 }
 
 bool CBotRoster::IsSniperPerchReserved(const CInsBot *requester, int team,
-                                        const Vector &pos) const
+                                        const Vector &pos, float minSpacing) const
 {
+    if (minSpacing < 64.0f) minSpacing = 64.0f;
     for (int i = 0; i < 64; i++)
     {
         const CInsBot &other = m_bots[i];
@@ -1352,9 +1444,80 @@ bool CBotRoster::IsSniperPerchReserved(const CInsBot *requester, int team,
             || other.m_info->IsDead() || other.m_info->GetTeamIndex() != team
             || !other.m_haveSniperSpot)
             continue;
+        float sep = minSpacing;
+        if (other.m_overwatchRole == tactical_geo::OW_ROLE_SNIPER && sep < 240.0f)
+            sep = 240.0f;
         float dx = other.m_sniperSpot.x - pos.x;
         float dy = other.m_sniperSpot.y - pos.y;
-        if (dx * dx + dy * dy < 288.0f * 288.0f) return true;
+        if (dx * dx + dy * dy < sep * sep) return true;
+    }
+    return false;
+}
+
+int CBotRoster::CountTacticalOverwatchBots(int team, int obj, int role,
+                                           const CInsBot *exclude) const
+{
+    int count = 0;
+    for (int i = 0; i < 64; i++)
+    {
+        const CInsBot &other = m_bots[i];
+        if (&other == exclude || !other.m_inUse || !other.m_info
+            || other.m_info->IsDead() || other.m_info->GetTeamIndex() != team)
+            continue;
+        if (other.m_haveSniperSpot && other.m_sniperObj == obj
+            && other.m_overwatchRole == role)
+            count++;
+    }
+    return count;
+}
+
+bool CBotRoster::ObjectiveContestSummary(int team, int obj,
+                                         bool &enemyInside,
+                                         int &friendlyInside) const
+{
+    enemyInside = false;
+    friendlyInside = 0;
+    const ObjPoint *op = g_Objectives.Get(obj);
+    if (!op || team < 1 || team > 2) return false;
+
+    const float tol = 2.0f;
+    auto posInside = [&](const Vector &p) -> bool
+    {
+        return p.x >= op->minX - tol && p.x <= op->maxX + tol
+            && p.y >= op->minY - tol && p.y <= op->maxY + tol
+            && p.z >= op->minZ - 8.0f && p.z <= op->maxZ + 8.0f;
+    };
+
+    if (g_FramePlayerTick == gpGlobals->tickcount && g_FramePlayerMax > 0)
+    {
+        for (int i = 1; i <= g_FramePlayerMax && i < 66; ++i)
+        {
+            const FramePlayerSnap &fp = g_FramePlayers[i];
+            if (!fp.valid || !fp.alive) continue;
+            if (!posInside(fp.origin)) continue;
+            if (fp.team == team) friendlyInside++;
+            else if (fp.team == 1 || fp.team == 2) enemyInside = true;
+        }
+        return true;
+    }
+    if (engine && playerinfomanager && gpGlobals)
+    {
+        int maxC = gpGlobals->maxClients;
+        if (maxC > 65) maxC = 65;
+        for (int i = 1; i <= maxC; ++i)
+        {
+            edict_t *pe = engine->PEntityOfEntIndex(i);
+            if (!pe || pe->IsFree()) continue;
+            IPlayerInfo *ppi = playerinfomanager->GetPlayerInfo(pe);
+            if (!ppi || !ppi->IsConnected() || !ppi->IsPlayer()
+                || ppi->IsObserver() || ppi->IsDead())
+                continue;
+            if (!posInside(ppi->GetAbsOrigin())) continue;
+            int pt = ppi->GetTeamIndex();
+            if (pt == team) friendlyInside++;
+            else if (pt == 1 || pt == 2) enemyInside = true;
+        }
+        return true;
     }
     return false;
 }
@@ -1407,21 +1570,41 @@ static bool SniperPathClearsObjectives(const int *path, int pathLen, int team)
 
 bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
 {
+    return AssignOverwatchPerch(bot, team, obj, tactical_geo::OW_ROLE_SNIPER, now);
+}
+
+bool CBotRoster::AssignOverwatchPerch(CInsBot *bot, int team, int obj, int role, float now)
+{
     if (!bot || team < 1 || team > 2 || obj < 0 || obj >= INSBOT_SNIPER_OBJECTIVES)
         return false;
+    const bool isSniperRole = (role == tactical_geo::OW_ROLE_SNIPER);
+    if (role == tactical_geo::OW_ROLE_RIFLEMAN)
+    {
+        int cap = insbot_tactical_overwatch_rifle_cap.GetInt();
+        if (cap <= 0) return false;
+        if (CountTacticalOverwatchBots(team, obj, role, bot) >= cap)
+            return false;
+    }
+
     RequestSniperCache(team, obj);
     SniperObjectiveCache &cache = m_sniperCache[team][obj];
-    if (!cache.ready || cache.bestCount <= 0) return false;
+    const SniperPerch *pool = isSniperRole ? cache.best : cache.tacticalBest;
+    const int poolCount = isSniperRole ? cache.bestCount : cache.tacticalBestCount;
+    if (!cache.ready || poolCount <= 0) return false;
     Vector botPos = bot->m_info->GetAbsOrigin();
     int botArea = bot->CurrentArea(botPos);
     if (botArea < 0) botArea = g_NavMesh.FindNearestArea(botPos);
     const ObjPoint *op = g_Objectives.Get(obj);
     if (!op) return false;
     g_navDangerEnabled = false;
+    NavClearRouteBias();
 
-    bool tried[INSBOT_SNIPER_BEST];
-    float costs[INSBOT_SNIPER_BEST];
-    for (int i = 0; i < INSBOT_SNIPER_BEST; i++) tried[i] = false;
+    const float minSpacing = isSniperRole ? 288.0f : tactical_geo::kTacticalPerchSpacing;
+    const float maxPhysDist = isSniperRole ? sniper_ow::kMaxPhysicalPathDist
+                                           : tactical_geo::kTacticalMaxPhysPath;
+
+    bool tried[INSBOT_SNIPER_BEST > INSBOT_TACTICAL_BEST ? INSBOT_SNIPER_BEST : INSBOT_TACTICAL_BEST];
+    for (int i = 0; i < poolCount; i++) tried[i] = false;
 
     int best = -1;
     int path[INSBOT_MAX_PATH * 4];
@@ -1431,11 +1614,11 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
     {
         float bestScore = -3.4e38f;
         best = -1;
-        for (int i = 0; i < cache.bestCount; i++)
+        for (int i = 0; i < poolCount; i++)
         {
             if (tried[i]) continue;
-            const SniperPerch &perch = cache.best[i];
-            if (IsSniperPerchReserved(bot, team, perch.pos)) continue;
+            const SniperPerch &perch = pool[i];
+            if (IsSniperPerchReserved(bot, team, perch.pos, minSpacing)) continue;
             if (sniper_ow::PerchCompromised(
                     perch.pos.x, perch.pos.y, perch.pos.z,
                     bot->m_compromisedPerchPos.x, bot->m_compromisedPerchPos.y,
@@ -1444,7 +1627,7 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
                 continue;
             float dx = perch.pos.x - botPos.x, dy = perch.pos.y - botPos.y, dz = perch.pos.z - botPos.z;
             float straightDist = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (straightDist > sniper_ow::kMaxStraightDist) continue;
+            if (straightDist > maxPhysDist) continue;
             float pathCost = g_NavMesh.GetPathCost(botArea, perch.areaIdx, 0);
             if (!sniper_ow::RouteCostAcceptable(straightDist, pathCost)) continue;
             float rankCost = sniper_ow::CappedRankCost(straightDist, pathCost);
@@ -1452,15 +1635,17 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
                               ^ (unsigned int)(i + 17) * 2246822519u;
             float jitter = (float)(hash % 1000) * 0.004f;
             float score = sniper_ow::AssignmentScore(perch.score, jitter, rankCost);
-            if (score > bestScore) { bestScore = score; best = i; costs[i] = rankCost; }
+            if (score > bestScore) { bestScore = score; best = i; }
         }
         if (best < 0) return false;
 
         extern CfgVar insbot_danger_avoid;
-        g_navDangerPenalty = insbot_danger_avoid.GetFloat();
-        g_navDangerEnabled = g_navDangerPenalty > 0.0f;
+        float dangerPen = isSniperRole ? insbot_danger_avoid.GetFloat()
+                                       : insbot_flank_danger_avoid.GetFloat();
+        g_navDangerPenalty = dangerPen;
+        g_navDangerEnabled = dangerPen > 0.0f;
         bool truncated = false;
-        pathLen = g_NavMesh.BuildPath(botArea, cache.best[best].areaIdx,
+        pathLen = g_NavMesh.BuildPath(botArea, pool[best].areaIdx,
                                       path, INSBOT_MAX_PATH * 4,
                                       bot->m_pathSeed, &truncated);
         g_navDangerEnabled = false;
@@ -1476,10 +1661,10 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
                     physDist += (curArea->center - prevArea->center).Length();
                 prevArea = curArea;
             }
-            if (prevArea) physDist += (cache.best[best].pos - prevArea->center).Length();
+            if (prevArea) physDist += (pool[best].pos - prevArea->center).Length();
         }
         bool clearsObjectives = pathLen > 0 && !truncated
-                             && sniper_ow::PhysicalRouteAcceptable(physDist)
+                             && physDist <= maxPhysDist
                              && SniperPathClearsObjectives(path, pathLen, team);
         if (clearsObjectives)
         {
@@ -1489,7 +1674,7 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
         tried[best] = true;
     }
 
-    const SniperPerch &perch = cache.best[best];
+    const SniperPerch &perch = pool[best];
     bot->m_sniperSpot = perch.pos;
     bot->m_sniperAimTarget = perch.aimTarget;
     bot->m_sniperArea = perch.areaIdx;
@@ -1501,6 +1686,8 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
     bot->m_sniperKills = 0;
     bot->m_haveSniperSpot = true;
     bot->m_sniperArrived = false;
+    bot->m_sniperArrivedAt = 0.0f;
+    bot->m_overwatchRole = (unsigned char)role;
     bot->m_sniperTransitDeadline = sniper_ow::TransitDeadline(now, chosenCost);
     bot->m_sniperYawCenter = perch.yawCenter;
     bot->m_sniperYawHalfSpan = perch.yawHalfSpan;
@@ -1512,8 +1699,10 @@ bool CBotRoster::AssignSniperPerch(CInsBot *bot, int team, int obj, float now)
     bot->m_sniperHearingDetour = false;
     bot->m_sniperHearingReturnTime = 0.0f;
     bot->m_sniperHoldUntil = 0.0f; // stamped on first 3D arrival
-    BotDbg("[insbots] %s assigned sniper perch obj=%d score=%.1f cost=%.0f stance=%s\n",
-           bot->m_name, obj, perch.score, chosenCost,
+    const char *roleTag = isSniperRole ? "sniper"
+                        : (role == tactical_geo::OW_ROLE_SUPPORT ? "support" : "rifle");
+    BotDbg("[insbots] %s assigned %s perch obj=%d elev=%.0f score=%.1f cost=%.0f stance=%s\n",
+           bot->m_name, roleTag, obj, perch.pos.z - op->minZ, perch.score, chosenCost,
            perch.stance == SNIPER_STANCE_CROUCH ? "crouch" : "stand");
     return true;
 }
@@ -1524,7 +1713,10 @@ void CBotRoster::UpdateDangerZones(float now)
     NavClearDangerZones();
     float radius = insbot_danger_radius.GetFloat();
     extern CfgVar insbot_danger_avoid;
-    if (radius <= 0.0f || !insbot_objectives.GetBool() || insbot_danger_avoid.GetFloat() <= 0.0f) return;
+    if (radius <= 0.0f || !insbot_objectives.GetBool()
+        || (insbot_danger_avoid.GetFloat() <= 0.0f
+            && insbot_flank_danger_avoid.GetFloat() <= 0.0f))
+        return;
 
     // Every bot actively fighting (enemy seen within the last 2s) marks the
     // fight area: its own position plus the enemy's last known position, so

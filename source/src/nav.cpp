@@ -7,6 +7,7 @@
 #include <math.h>
 
 #include "nav.h"
+#include "tactical_geometry_math.h"
 #include "profile.h"
 #ifndef TESTING_NATIVE
 #include "cfgvar.h"
@@ -58,6 +59,50 @@ static int    s_dangerCount = 0;
 
 float g_navDangerPenalty = 6000.0f; // added per area inside a danger zone
 bool  g_navDangerEnabled = false;   // set per-bot right before BuildPath
+
+struct NavRouteBiasState
+{
+    bool  enabled;
+    float startX, startY;
+    float dirX, dirY;
+    float sideSign;
+    float strength;
+    float desiredLateral;
+};
+static NavRouteBiasState s_routeBias = { false, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 380.0f };
+
+void NavClearRouteBias()
+{
+    s_routeBias.enabled = false;
+    s_routeBias.sideSign = 0.0f;
+    s_routeBias.strength = 0.0f;
+}
+
+void NavSetRouteBias(const Vector &start, const Vector &goal,
+                     float sideSign, float strength, float desiredLateral)
+{
+    if (sideSign == 0.0f || strength <= 0.0f)
+    {
+        NavClearRouteBias();
+        return;
+    }
+    float dx = goal.x - start.x;
+    float dy = goal.y - start.y;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 64.0f)
+    {
+        NavClearRouteBias();
+        return;
+    }
+    s_routeBias.enabled = true;
+    s_routeBias.startX = start.x;
+    s_routeBias.startY = start.y;
+    s_routeBias.dirX = dx / len;
+    s_routeBias.dirY = dy / len;
+    s_routeBias.sideSign = sideSign;
+    s_routeBias.strength = strength;
+    s_routeBias.desiredLateral = (desiredLateral >= 64.0f) ? desiredLateral : 380.0f;
+}
 
 void CNavMesh::RefreshCostParamsFromGlobals()
 {
@@ -3280,12 +3325,23 @@ float CNavMesh::EdgeCost(int fromIdx, int toIdx, int connSlot, int seed) const
         if (bad >= 3) cost += 500000.0f;
     }
 
+    if (s_routeBias.enabled && s_routeBias.strength > 0.0f)
+    {
+        cost += tactical_geo::FlankCorridorBiasCost(
+            to.center.x, to.center.y,
+            s_routeBias.startX, s_routeBias.startY,
+            s_routeBias.dirX, s_routeBias.dirY,
+            s_routeBias.sideSign, s_routeBias.strength,
+            s_routeBias.desiredLateral);
+    }
+
     if (seed)
     {
         unsigned int h = (unsigned int)fromIdx * 2654435761u
                        + (unsigned int)toIdx * 40503u
                        + (unsigned int)seed * 2246822519u;
         cost += (float)(h & 0x3F);
+        cost += tactical_geo::CoarseCellRouteJitter(to.center.x, to.center.y, seed);
     }
     return cost;
 }
@@ -3517,7 +3573,7 @@ float CNavMesh::GetPathCost(int startIdx, int goalIdx, int seed)
     const unsigned int costHash = ((unsigned int)startIdx * 73856093u)
                                 ^ ((unsigned int)goalIdx * 19349663u);
     const int costBase = (int)((costHash & 63u) << 2);
-    if (seed == 0 && !m_costParams.dangerEnabled)
+    if (seed == 0 && !m_costParams.dangerEnabled && !s_routeBias.enabled)
     {
         for (int way = 0; way < 4; way++)
         {
@@ -3535,7 +3591,7 @@ float CNavMesh::GetPathCost(int startIdx, int goalIdx, int seed)
 
     NavSearchResult result = Search(startIdx, goalIdx, seed, 0, 0, false, 0);
     m_lastSearchStatus = result.status;
-    if (seed == 0 && !m_costParams.dangerEnabled
+    if (seed == 0 && !m_costParams.dangerEnabled && !s_routeBias.enabled
         && result.status != NAV_SEARCH_ALLOC_FAILURE
         && result.status != NAV_SEARCH_EXPANSION_LIMIT)
     {

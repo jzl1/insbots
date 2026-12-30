@@ -48,6 +48,8 @@ extern CfgVar                insbot_avoid_ladder;
 extern CfgVar                insbot_avoid_narrow;
 extern CfgVar                insbot_ladder_up_penalty;
 extern CfgVar                insbot_danger_avoid;
+extern CfgVar                insbot_flank_corridor_bias;
+extern CfgVar                insbot_flank_danger_avoid;
 extern CfgVar                insbot_streaming;
 
 void CInsBot::UpdatePathTo(const Vector &goal, bool force)
@@ -108,17 +110,32 @@ void CInsBot::UpdatePathTo(const Vector &goal, bool force)
     g_navLadderPenalty   = insbot_avoid_ladder.GetFloat();
     g_navNarrowPenalty   = insbot_avoid_narrow.GetFloat();
     g_navLadderUpPenalty = insbot_ladder_up_penalty.GetFloat();
-    // Capture-committed bots and snipers still walking to a perch route
-    // around active firefights (dynamic zones refreshed each frame by
-    // CBotRoster::UpdateDangerZones). Stationed snipers keep their post.
-    g_navDangerPenalty = insbot_danger_avoid.GetFloat();
-    g_navDangerEnabled = (m_captureCommit
-                          || (m_haveSniperSpot && !m_sniperArrived))
-                         && g_navDangerPenalty > 0.0f;
+    // Capture-committed bots, transiting overwatch bots, and active flankers
+    // route around active firefights (dynamic zones refreshed each frame by
+    // CBotRoster::UpdateDangerZones). Stationed overwatch bots keep their post.
+    float dangerPen = 0.0f;
+    bool useDanger = false;
+    if (m_captureCommit || (m_haveSniperSpot && !m_sniperArrived))
+    {
+        float p = insbot_danger_avoid.GetFloat();
+        if (p > 0.0f) { dangerPen = p; useDanger = true; }
+    }
+    if (m_flankRouteBiasActive)
+    {
+        float fp = insbot_flank_danger_avoid.GetFloat();
+        if (fp > dangerPen) { dangerPen = fp; useDanger = true; }
+        float corridorStrength = insbot_flank_corridor_bias.GetFloat();
+        if (corridorStrength > 0.0f && m_flankBiasSide != 0.0f)
+            NavSetRouteBias(m_flankBiasOrigin, m_flankBiasGoal,
+                            m_flankBiasSide, corridorStrength);
+    }
+    g_navDangerPenalty = dangerPen;
+    g_navDangerEnabled = useDanger;
 
     m_pathContinues = false;
     m_pathLen = g_NavMesh.BuildPath(start, end, m_path, INSBOT_MAX_PATH, m_pathSeed, &m_pathContinues);
     g_navDangerEnabled = false; // the flag only lives for this bot's BuildPath call
+    NavClearRouteBias();
     if (m_pathLen <= 0)
     {
         // unreachable right now: retry soon instead of beelining for seconds

@@ -34,6 +34,7 @@
 #include "vehicle_target_math.h"
 #include "fire_control_math.h"
 #include "sniper_overwatch.h"
+#include "tactical_geometry_math.h"
 #include "dm_compat.h"
 
 extern IVEngineServer       *engine;
@@ -71,6 +72,8 @@ extern CfgVar insbot_capture_defend_range;
 extern CfgVar insbot_capture_percent;
 extern CfgVar insbot_danger_avoid;
 extern CfgVar insbot_danger_radius;
+extern CfgVar insbot_flank_routes;
+extern CfgVar insbot_flank_lateral;
 extern CfgVar insbot_streaming;
 extern CfgVar insbot_goal_classnames;
 extern CfgVar insbot_randomize_customization;
@@ -81,6 +84,10 @@ extern CfgVar insbot_sniper_overwatch;
 extern CfgVar insbot_sniper_relocate_kills;
 extern CfgVar insbot_sniper_perch_time_min;
 extern CfgVar insbot_sniper_perch_time_max;
+extern CfgVar insbot_tactical_overwatch;
+extern CfgVar insbot_tactical_perch_time_min;
+extern CfgVar insbot_tactical_perch_time_max;
+extern CfgVar insbot_tactical_quiet_push;
 extern CfgVar insbot_ironsights;
 extern int s_offset_m_hActiveWeapon;
 extern int s_offset_m_iClip1;
@@ -347,6 +354,7 @@ void CInsBot::ThinkDeadReset(float now)
     m_haveHoldSpot = false; m_patrolling = false;
     m_holdUntil = 0.0f;
     ClearSniperPerchState();
+    ClearFlankState();
     m_compromisedPerchPos = Vector(0, 0, 0); m_compromisedPerchUntil = 0.0f;
     m_dropHoldSince = 0.0f; m_dropHoldExpired = false;
     m_avoidObj = -1; m_avoidUntil = 0.0f; m_nextTeleportOk = 0.0f;
@@ -456,7 +464,7 @@ void CInsBot::ThinkWeaponAndAmmo(float now)
                     m_hasSniperLoadoutCache = m_wepIsSniper;
                     m_hasSniperLoadoutValid = true;
                 }
-                if (!HasSniperLoadout())
+                if (GetOverwatchRole() == tactical_geo::OW_ROLE_NONE)
                 {
                     ClearSniperPerchState();
                 }
@@ -637,6 +645,7 @@ void CInsBot::ThinkAlive()
         m_rpgReloading = false; m_rpgReloadPulseAt = 0.0f; m_rpgReloadDeadline = 0.0f;
         m_m203ActionNextPulse = 0.0f; m_m203FiredShot = false;
         ClearSniperPerchState();
+        ClearFlankState();
         m_sniperRelocateTime = 0.0f;
         m_compromisedPerchPos = Vector(0, 0, 0); m_compromisedPerchUntil = 0.0f;
         m_hearUntil = 0; m_nextHearTime = 0; m_hearTarget = Vector(0, 0, 0);
@@ -666,6 +675,7 @@ void CInsBot::ThinkAlive()
     m_haveNavDest = false;   // set true by movement code below if a dest is chosen
     m_traversingLadder = false;
     m_navTurnAngle = 0.0f;
+    m_flankRouteBiasActive = false;
 
     extern CfgVar insbot_freeze;
     // The game suppresses player movement between round_reset and
@@ -1704,9 +1714,17 @@ void CInsBot::ThinkAlive()
 
         // Proactive cover: if engaging in the open beyond 250u, seek cover even if healthy.
         // If already holding cover from proactive cover, stay committed until the 3.0s LOS exit.
-        // Stationed snipers (inside the 3D aperture) are excluded: they hold
-        // their overwatch vantage point.
-        bool sniperAtPerch = HasSniperLoadout() && AtSniperPerch(pos);
+        // Stationed overwatch bots (snipers, LMGs, overwatch riflemen inside
+        // the 3D aperture) are excluded: they hold their high-ground vantage.
+        Vector combatThreatPos = (losNow && pi) ? pi->GetAbsOrigin() : m_enemyLastPos;
+        bool onHighGround = tactical_geo::HasHighGroundOverThreat(pos.z, combatThreatPos.z);
+        bool holdHighGround = tactical_geo::ShouldHoldHighGroundInCombat(
+            onHighGround, inWeaponRange, losNow, now - m_enemyLastSeen, hurt);
+        bool sniperAtPerch = m_haveSniperSpot
+                          && (AtSniperPerch(pos)
+                              || (onHighGround
+                                  && xyd(pos, m_sniperSpot) <= 128.0f
+                                  && fabsf(pos.z - m_sniperSpot.z) <= 48.0f));
         bool proactiveCover = false;
         if (insbot_takecover.GetBool() && insbot_cover_on_engage.GetBool()
             && engaging && !leaderCoverActive && !sniperAtPerch)
@@ -1757,8 +1775,10 @@ void CInsBot::ThinkAlive()
         }
 
         bool sniperDuckCover = sniper_ow::SniperHoldSupported(
-            m_sniperStance == SNIPER_STANCE_CROUCH, m_sniperHasSillCover);
-        bool sniperHoldPosition = sniperAtPerch && !hurt
+            m_sniperStance == SNIPER_STANCE_CROUCH, m_sniperHasSillCover)
+            || onHighGround;
+        bool sniperHoldPosition = (sniperAtPerch || (holdHighGround && (suppressed || reloadActive)))
+                               && !hurt
                                && (!(suppressed || reloadActive)
                                    || sniperDuckCover);
         bool  vulnerable = !sniperHoldPosition
@@ -1843,7 +1863,7 @@ void CInsBot::ThinkAlive()
             {
                 // Dead bots can't capture: hurt/reloading committed bots still
                 // break contact to cover exactly like everyone else.
-                if (HasSniperLoadout() && hurt && m_haveSniperSpot)
+                if (hurt && m_haveSniperSpot)
                 {
                     AbandonSniperPerch(now, true);
                 }
@@ -1876,7 +1896,8 @@ void CInsBot::ThinkAlive()
                         int t = COVER_NONE;
                         Vector spotTmp;
                         bool lowTmp = false;
-                        if (ChooseCoverSpot(threat, spotTmp, t, &lowTmp, proactiveCover ? 350.0f : 0.0f))
+                        bool aggressiveCover = proactiveCover && !hurt && !reloadActive && !suppressed;
+                        if (ChooseCoverSpot(threat, spotTmp, t, &lowTmp, proactiveCover ? 350.0f : 0.0f, aggressiveCover, hurt))
                         {
                             m_coverSpot = spotTmp;
                             chosenLow = lowTmp;
@@ -2062,10 +2083,10 @@ void CInsBot::ThinkAlive()
                 }
                 // Beyond CONVERGE_RADIUS: full follow speed from UpdateSquadFollow
             }
-            else if ((dist > combatStopDist && !(HasSniperLoadout() && m_haveSniperSpot))
-                     || (!losNow && !HasSniperLoadout())
-                     || (!losNow && HasSniperLoadout() && !m_haveSniperSpot
-                         && now - m_enemyLastSeen > 4.5f))
+            else if (!holdHighGround
+                     && ((dist > combatStopDist && !(m_haveSniperSpot && (HasSniperLoadout() || sniperAtPerch)))
+                         || (!losNow && !(m_haveSniperSpot && (HasSniperLoadout() || sniperAtPerch))
+                             && (!HasSniperLoadout() || now - m_enemyLastSeen > 4.5f))))
             {
                 if (m_haveCover) g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
                 m_haveCover = false; m_chosenCoverTier = 0; m_chosenCoverIsLow = false;
@@ -2079,13 +2100,13 @@ void CInsBot::ThinkAlive()
             {
                 if (m_haveCover) g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
                 m_haveCover = false; m_chosenCoverTier = 0; m_chosenCoverIsLow = false;
-                if (HasSniperLoadout() && losNow && m_haveSniperSpot
-                    && (m_sniperStance == SNIPER_STANCE_CROUCH
-                        || (m_sniperHasSillCover && (reloadActive || suppressed))))
+                if ((losNow && m_haveSniperSpot && (HasSniperLoadout() || sniperAtPerch)
+                     && (m_sniperStance == SNIPER_STANCE_CROUCH
+                         || (m_sniperHasSillCover && (reloadActive || suppressed))))
+                    || (onHighGround && !hurt && (reloadActive || suppressed)))
                 {
-                    // Only crouch when this perch was explicitly validated
-                    // from the lower firing origin, or when ducking behind
-                    // Sill cover for an unhurt reload/suppression pause.
+                    // Crouch on a validated crouch perch, behind Sill cover, or
+                    // behind a rooftop edge when reloading/suppressed on high ground.
                     buttons |= IN_DUCK;
                 }
             }
@@ -2319,22 +2340,26 @@ void CInsBot::ThinkAlive()
                 m_objRepick = now + frand(6.0f, 10.0f);
             }
 
-            // Objective-specific sniper overwatch. Runs before PICK_ADVANCE so
-            // defending snipers on Push maps (where defenders own all points
-            // and PickGoal returns PICK_ADVANCE) still overwatch the frontline
-            // friendly objective instead of charging into enemy spawn.
+            // Objective-specific overwatch for Snipers, LMG/Support, and capped
+            // Riflemen. Runs before PICK_ADVANCE so defenders on Push maps
+            // (where PickGoal returns PICK_ADVANCE) still overwatch the
+            // frontline friendly objective instead of charging enemy spawn.
             bool overwatchActive = false;
-            bool overwatchEnabled = insbot_sniper_overwatch.GetBool();
-            if (m_haveSniperSpot && !overwatchEnabled)
-            {
-                AbandonSniperPerch(now, false);
-            }
+            int owRole = GetOverwatchRole();
+            bool isSniperRole = (owRole == tactical_geo::OW_ROLE_SNIPER);
+            bool roleOverwatchEnabled =
+                (isSniperRole && insbot_sniper_overwatch.GetBool())
+                || ((owRole == tactical_geo::OW_ROLE_SUPPORT
+                     || owRole == tactical_geo::OW_ROLE_RIFLEMAN)
+                    && insbot_tactical_overwatch.GetBool());
             int owObj = (m_objGoal >= 0) ? m_objGoal : g_Objectives.FrontlineDefendObjective(myTeam);
-            if (m_haveSniperSpot && (owObj < 0 || captureCommitted))
+            if (m_haveSniperSpot
+                && (!roleOverwatchEnabled || owObj < 0 || captureCommitted
+                    || (m_overwatchRole != 0 && m_overwatchRole != owRole)))
             {
                 AbandonSniperPerch(now, false);
             }
-            if (!captureCommitted && HasSniperLoadout() && overwatchEnabled
+            if (!captureCommitted && roleOverwatchEnabled
                 && owObj >= 0 && (m_haveSniperSpot || now > m_sniperRelocateTime))
             {
                 if (m_haveSniperSpot
@@ -2342,10 +2367,17 @@ void CInsBot::ThinkAlive()
                     AbandonSniperPerch(now, false);
                 if (!m_haveSniperSpot && now > m_sniperRelocateTime)
                 {
-                    if (g_Bots.AssignSniperPerch(this, myTeam, owObj, now))
+                    if (g_Bots.AssignOverwatchPerch(this, myTeam, owObj, owRole, now))
+                    {
                         m_haveHoldSpot = false;
+                        ClearFlankState();
+                    }
                     else
-                        m_sniperRelocateTime = now + frand(1.5f, 3.0f);
+                    {
+                        m_sniperRelocateTime = now
+                            + (owRole == tactical_geo::OW_ROLE_RIFLEMAN
+                               ? frand(4.0f, 7.0f) : frand(1.5f, 3.0f));
+                    }
                 }
                 if (m_haveSniperSpot)
                 {
@@ -2366,41 +2398,86 @@ void CInsBot::ThinkAlive()
                         if (!m_sniperArrived)
                         {
                             m_sniperArrived = true;
-                            float minTime = insbot_sniper_perch_time_min.GetFloat();
-                            float maxTime = insbot_sniper_perch_time_max.GetFloat();
+                            m_sniperArrivedAt = now;
+                            float minTime = isSniperRole
+                                ? insbot_sniper_perch_time_min.GetFloat()
+                                : insbot_tactical_perch_time_min.GetFloat();
+                            float maxTime = isSniperRole
+                                ? insbot_sniper_perch_time_max.GetFloat()
+                                : insbot_tactical_perch_time_max.GetFloat();
                             m_sniperHoldUntil = sniper_ow::HoldDeadline(
                                 now, minTime, maxTime, frand(0.0f, 1.0f));
                             m_headingYaw = m_sniperYawCenter;
                             m_nextHeadingChange = now + frand(1.5f, 4.0f);
-                            BotDbg("[insbots] %s arrived at sniper perch obj=%d\n",
-                                   m_name, m_sniperObj);
+                            const char *roleTag = isSniperRole ? "sniper"
+                                : (owRole == tactical_geo::OW_ROLE_SUPPORT ? "support" : "rifle");
+                            BotDbg("[insbots] %s arrived at %s perch obj=%d\n",
+                                   m_name, roleTag, m_sniperObj);
                         }
-                        // Halt and use the posture whose firing origin
-                        // passed the objective/approach LOS tests.
-                        fwd = 0; side = 0;
-                        if (m_sniperStance == SNIPER_STANCE_CROUCH
-                            || (m_sniperHasSillCover
-                                && (m_reloadUntil > now
-                                    || now < m_suppressedUntil)))
-                            buttons |= IN_DUCK;
-                        if (now >= m_nextHeadingChange)
+
+                        // Dynamic break-off for non-sniper fire-support perches:
+                        // roll forward if attacking with no targets, or drop in
+                        // if defending a contested under-defended objective.
+                        bool brokeOff = false;
+                        if (!isSniperRole)
                         {
-                            m_nextHeadingChange = now + frand(1.5f, 4.0f);
-                            float half = m_sniperYawHalfSpan;
-                            m_headingYaw = m_sniperYawCenter
-                                         + (half > 0.0f ? frand(-half, half) : 0.0f);
+                            bool isDefendingObj = (g_Objectives.Relation(m_sniperObj, myTeam) > 0);
+                            bool enemyInside = false;
+                            int friendlyInside = 0;
+                            if (isDefendingObj)
+                                g_Bots.ObjectiveContestSummary(myTeam, m_sniperObj,
+                                                               enemyInside, friendlyInside);
+                            int curHp = m_info ? m_info->GetHealth() : 100;
+                            bool perchHurt = (curHp > 0 && curHp <= insbot_cover_health.GetInt());
+                            tactical_geo::TacticalBreakoffReason brk =
+                                tactical_geo::DecideTacticalPerchBreakoff(
+                                    isDefendingObj, now, m_sniperArrivedAt,
+                                    m_enemyLastSeen, m_sniperHoldUntil, perchHurt,
+                                    enemyInside, friendlyInside,
+                                    insbot_tactical_quiet_push.GetFloat());
+                            if (brk != tactical_geo::TACTICAL_HOLD)
+                            {
+                                BotDbg("[insbots] %s tactical perch break-off obj=%d reason=%d\n",
+                                       m_name, m_sniperObj, (int)brk);
+                                AbandonSniperPerch(now, brk == tactical_geo::TACTICAL_BREAK_HURT);
+                                if (brk == tactical_geo::TACTICAL_BREAK_ATTACK_QUIET
+                                    || brk == tactical_geo::TACTICAL_BREAK_DEFEND_CONTEST)
+                                {
+                                    m_sniperRelocateTime = now + frand(12.0f, 18.0f);
+                                }
+                                brokeOff = true;
+                            }
                         }
-                        view.y = m_headingYaw;
-                        Vector aimEye = pos + Vector(0, 0, (buttons & IN_DUCK) ? 36.0f : 58.0f);
-                        Vector aimDelta = m_sniperAimTarget - aimEye;
-                        float aimHyp = sqrtf(aimDelta.x * aimDelta.x + aimDelta.y * aimDelta.y);
-                        float aimPitch = (aimHyp > 1.0f)
-                            ? -atan2f(aimDelta.z, aimHyp) * (180.0f / 3.14159265f)
-                            : 0.0f;
-                        if (aimPitch > 35.0f) aimPitch = 35.0f;
-                        else if (aimPitch < -35.0f) aimPitch = -35.0f;
-                        view.x = aimPitch;
-                        overwatchActive = true;
+
+                        if (!brokeOff)
+                        {
+                            // Halt and use the posture whose firing origin
+                            // passed the objective/approach LOS tests.
+                            fwd = 0; side = 0;
+                            if (m_sniperStance == SNIPER_STANCE_CROUCH
+                                || (m_sniperHasSillCover
+                                    && (m_reloadUntil > now
+                                        || now < m_suppressedUntil)))
+                                buttons |= IN_DUCK;
+                            if (now >= m_nextHeadingChange)
+                            {
+                                m_nextHeadingChange = now + frand(1.5f, 4.0f);
+                                float half = m_sniperYawHalfSpan;
+                                m_headingYaw = m_sniperYawCenter
+                                             + (half > 0.0f ? frand(-half, half) : 0.0f);
+                            }
+                            view.y = m_headingYaw;
+                            Vector aimEye = pos + Vector(0, 0, (buttons & IN_DUCK) ? 36.0f : 58.0f);
+                            Vector aimDelta = m_sniperAimTarget - aimEye;
+                            float aimHyp = sqrtf(aimDelta.x * aimDelta.x + aimDelta.y * aimDelta.y);
+                            float aimPitch = (aimHyp > 1.0f)
+                                ? -atan2f(aimDelta.z, aimHyp) * (180.0f / 3.14159265f)
+                                : 0.0f;
+                            if (aimPitch > 35.0f) aimPitch = 35.0f;
+                            else if (aimPitch < -35.0f) aimPitch = -35.0f;
+                            view.x = aimPitch;
+                            overwatchActive = true;
+                        }
                     }
                     else
                     {
@@ -2469,6 +2546,7 @@ void CInsBot::ThinkAlive()
 
                 if (insideObjective)
                 {
+                    if (m_flankObj >= 0) ClearFlankState();
                     // arrived: take a DISTINCT spread spot around the point (not the
                     // center) so bots hold corners/edges instead of clumping
                     if (!m_haveHoldSpot)
@@ -2604,7 +2682,110 @@ void CInsBot::ThinkAlive()
                 else
                 {
                     m_haveHoldSpot = false;
-                    MoveToward(op->center, fwd, side, buttons, view);
+                    Vector assaultDest = op->center;
+                    if (insbot_flank_routes.GetBool() && !captureCommitted
+                        && !IsSquadFollower() && g_NavMesh.IsLoaded())
+                    {
+                        float distToObj = sqrtf(distSq);
+                        if (m_flankObj != m_objGoal)
+                        {
+                            ClearFlankState();
+                            m_flankObj = m_objGoal;
+                            tactical_geo::AssaultLane lane = tactical_geo::SelectAssaultLane(
+                                m_ordinal, m_pathSeed, m_objGoal);
+                            m_flankLane = (unsigned char)lane;
+                            m_flankBiasOrigin = pos;
+                            m_flankBiasGoal = op->center;
+                            m_flankBiasSide = tactical_geo::LaneSideSign(lane);
+
+                            float entryX = op->center.x, entryY = op->center.y;
+                            bool attackingObj = (g_Objectives.Relation(m_objGoal, myTeam) <= 0);
+                            if (attackingObj && tactical_geo::ShouldStartFlankStaging(distToObj, lane))
+                            {
+                                float ax = 0.0f, ay = 0.0f;
+                                if (tactical_geo::ComputeFlankStagingTarget(
+                                        pos.x, pos.y, op->center.x, op->center.y,
+                                        lane, insbot_flank_lateral.GetFloat(), ax, ay))
+                                {
+                                    Vector rawAnchor(ax, ay, op->center.z);
+                                    int myArea = CurrentArea(pos);
+                                    int myComp = (myArea >= 0) ? g_NavMesh.ComponentForArea(myArea) : -1;
+                                    int candArea = g_NavMesh.FindNearestArea(rawAnchor);
+                                    if (candArea >= 0 && myComp >= 0
+                                        && g_NavMesh.ComponentForArea(candArea) != myComp)
+                                    {
+                                        candArea = g_NavMesh.FindClosestReachableArea(myArea, rawAnchor);
+                                    }
+                                    const NavAreaData *anchorArea = g_NavMesh.Area(candArea);
+                                    if (anchorArea)
+                                    {
+                                        float anchorObjDist = xyd(anchorArea->center, op->center);
+                                        if (anchorObjDist >= 200.0f && anchorObjDist <= 1400.0f)
+                                        {
+                                            m_flankAnchor = anchorArea->center;
+                                            m_flankStageActive = true;
+                                            m_flankStartTime = now;
+                                            m_repathTime = 0.0f;
+                                            tactical_geo::ComputeApproachEntryPoint(
+                                                op->minX, op->maxX, op->minY, op->maxY,
+                                                m_flankAnchor.x, m_flankAnchor.y, entryX, entryY);
+                                        }
+                                    }
+                                }
+                            }
+                            if (!m_flankStageActive)
+                            {
+                                tactical_geo::ComputeApproachEntryPoint(
+                                    op->minX, op->maxX, op->minY, op->maxY,
+                                    pos.x, pos.y, entryX, entryY);
+                            }
+                            m_flankEntry = Vector(entryX, entryY, op->center.z);
+                            if (insbot_debug.GetBool() && lane != tactical_geo::LANE_DIRECT)
+                            {
+                                BotDbg("[insbots] %s FLANK lane=%s obj=%d staged=%d anchor=(%.0f,%.0f) entry=(%.0f,%.0f)\n",
+                                       m_name,
+                                       lane == tactical_geo::LANE_FLANK_LEFT ? "left" : "right",
+                                       m_objGoal, m_flankStageActive ? 1 : 0,
+                                       m_flankAnchor.x, m_flankAnchor.y,
+                                       m_flankEntry.x, m_flankEntry.y);
+                            }
+                        }
+
+                        if (m_flankStageActive)
+                        {
+                            float anchorDist = xyd(pos, m_flankAnchor);
+                            if (tactical_geo::FlankStageCompleted(
+                                    anchorDist, distToObj, now - m_flankStartTime,
+                                    tactical_geo::kFlankStageTimeout))
+                            {
+                                m_flankStageActive = false;
+                                m_flankStageDone = true;
+                                float ex = op->center.x, ey = op->center.y;
+                                tactical_geo::ComputeApproachEntryPoint(
+                                    op->minX, op->maxX, op->minY, op->maxY,
+                                    pos.x, pos.y, ex, ey);
+                                m_flankEntry = Vector(ex, ey, op->center.z);
+                                m_repathTime = 0.0f;
+                            }
+                        }
+
+                        if (m_flankStageActive)
+                        {
+                            assaultDest = m_flankAnchor;
+                            m_flankRouteBiasActive = true;
+                        }
+                        else if (m_flankLane != (unsigned char)tactical_geo::LANE_DIRECT)
+                        {
+                            assaultDest = m_flankEntry;
+                            m_flankRouteBiasActive = (distSq > 350.0f * 350.0f);
+                        }
+                        else
+                        {
+                            assaultDest = m_flankEntry;
+                        }
+                    }
+                    MoveToward(assaultDest, fwd, side, buttons, view);
+                    m_flankRouteBiasActive = false;
                 }
             }
             else

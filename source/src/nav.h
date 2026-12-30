@@ -523,9 +523,16 @@ extern float g_navLadderUpPenalty;  // extra cost when climbing UP a ladder (des
 extern float g_navNarrowPenalty;    // additive cost multiplier for narrow walk portals
 
 // Dynamic firefight-avoidance zones (fed per-frame by the roster). Only
-// capture-committed bots enable the penalty (g_navDangerEnabled), so normal
-// navigation is never distorted by a nearby fight.
+// capture-committed bots, transiting snipers, and active flankers enable the
+// penalty (g_navDangerEnabled), so normal navigation is never distorted.
 extern float g_navDangerPenalty;   // additive A* cost per area inside a danger zone
 extern bool   g_navDangerEnabled;  // per-bot flag: route around active firefights
 void NavClearDangerZones();
 void NavAddDangerZone(const Vector &center, float radius);
+
+// Coherent lateral corridor bias for multi-route flanking (per-BuildPath call).
+// Strictly additive and non-negative so A* remains admissible.
+void NavClearRouteBias();
+void NavSetRouteBias(const Vector &start, const Vector &goal,
+                     float sideSign, float strength,
+                     float desiredLateral = 380.0f);
