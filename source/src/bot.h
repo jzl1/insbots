@@ -95,30 +95,93 @@ enum CoverTier {
 #define COVER_TIER_PARTIAL_MIN ((COVER_SECTORS * 4 + 7) / 8)
 #define COVER_TIER_SPOT_MIN    ((COVER_SECTORS * 2 + 7) / 8)
 
+#define COVER_MAX_Z_DIFF 72.0f
+
 struct CoverPoint {
-    Vector        pos;
-    unsigned char blockMask[COVER_SECTORS];  // standing-eye occlusion per sector
-    unsigned char crouchMask[COVER_SECTORS]; // crouch-eye occlusion per sector
-    int           tier;          // CoverTier value at load time
-    unsigned char isLowOnly;     // 1 if protection only below crouch height (crates/sandbags)
-    int           areaIdx;       // owning nav area
+    Vector         pos;          // 12 B
+    int            areaIdx;      //  4 B: owning nav area
+    unsigned short blockMask;    //  2 B: bit d = standing-eye occlusion for sector d
+    unsigned short crouchMask;   //  2 B: bit d = crouch-eye occlusion for sector d
+    unsigned char  tier;         //  1 B: CoverTier value at load time
+    unsigned char  isLowOnly;    //  1 B: 1 if protection only below crouch height (crates/sandbags)
+    unsigned short pad;          //  2 B: explicit padding -> 24 B total
 };
 
-// Bin the bearing from `from` to `to` into the sector whose sampled ray is
-// angularly closest. Ties resolve toward the higher sector index, which is what
-// the previous inline `(yaw + half) / width` arithmetic did.
-inline int CoverSectorFor(const Vector &from, const Vector &to)
+inline bool CoverMaskHas(unsigned short mask, int sec)
 {
-    float yawDeg = atan2f(to.y - from.y, to.x - from.x) * (180.0f / 3.14159265358979f);
-    yawDeg = fmodf(yawDeg + 360.0f, 360.0f);
-    int sec = (int)(fmodf(yawDeg + COVER_SECTOR_DEG * 0.5f, 360.0f) / COVER_SECTOR_DEG);
-    return sec % COVER_SECTORS;
+    return ((mask >> sec) & 1u) != 0;
 }
 
-inline int CoverMaskPopcount(const unsigned char *mask)
+// Bin the bearing from `from` to `to` into the sector whose sampled ray is
+// angularly closest. Ties resolve toward the higher sector index (increasing
+// bearing). For 12 sectors (30 deg each), quadrant slope comparisons against
+// tan(15 deg), 1, and tan(75 deg) avoid atan2f and fmodf completely.
+inline int CoverSectorFor(const Vector &from, const Vector &to)
+{
+#if COVER_SECTORS == 12
+    const double dx = (double)to.x - (double)from.x;
+    const double dy = (double)to.y - (double)from.y;
+    const double ax = (dx < 0.0) ? -dx : dx;
+    const double ay = (dy < 0.0) ? -dy : dy;
+    if (ax == 0.0 && ay == 0.0) return 0;
+    // tan(15 deg) = 2 - sqrt(3), tan(75 deg) = 2 + sqrt(3)
+    const double kTan15 = 0.26794919243112270647;
+    const double kTan75 = 3.73205080756887729353;
+    // Tiny tolerance (~1e-6 rad) ensures float cosf/sinf of exact tie bearings
+    // (15, 45, 75, ... deg) round consistently toward increasing bearing.
+    const double kTieEps = 1e-6;
+    if (dx >= 0.0 && dy >= 0.0)
+    {
+        // Q1: [0, 90] deg, ay/ax increasing with bearing
+        const double t15 = ax * kTan15;
+        if (ay + t15 * kTieEps < t15) return 0;
+        if (ay + ax * kTieEps < ax) return 1;
+        const double t75 = ax * kTan75;
+        if (ay + t75 * kTieEps < t75) return 2;
+        return 3;
+    }
+    if (dx < 0.0 && dy >= 0.0)
+    {
+        // Q2: (90, 180] deg, ay/ax decreasing with bearing
+        const double t75 = ax * kTan75;
+        if (ay > t75 + t75 * kTieEps) return 3;
+        if (ay > ax + ax * kTieEps) return 4;
+        const double t15 = ax * kTan15;
+        if (ay > t15 + t15 * kTieEps) return 5;
+        return 6;
+    }
+    if (dx <= 0.0 && dy < 0.0)
+    {
+        // Q3: (180, 270] deg, ay/ax increasing with bearing
+        const double t15 = ax * kTan15;
+        if (ay + t15 * kTieEps < t15) return 6;
+        if (ay + ax * kTieEps < ax) return 7;
+        const double t75 = ax * kTan75;
+        if (ay + t75 * kTieEps < t75) return 8;
+        return 9;
+    }
+    // Q4: (270, 360) deg, ay/ax decreasing with bearing
+    const double t75 = ax * kTan75;
+    if (ay > t75 + t75 * kTieEps) return 9;
+    if (ay > ax + ax * kTieEps) return 10;
+    const double t15 = ax * kTan15;
+    if (ay > t15 + t15 * kTieEps) return 11;
+    return 0;
+#else
+    float yawDeg = atan2f(to.y - from.y, to.x - from.x) * (180.0f / 3.14159265358979f);
+    if (yawDeg < 0.0f) yawDeg += 360.0f;
+    float shifted = yawDeg + COVER_SECTOR_DEG * 0.5f;
+    if (shifted >= 360.0f) shifted -= 360.0f;
+    int sec = (int)(shifted / COVER_SECTOR_DEG);
+    return (sec >= COVER_SECTORS) ? (sec % COVER_SECTORS) : sec;
+#endif
+}
+
+inline int CoverMaskPopcount(unsigned short mask)
 {
     int n = 0;
-    for (int d = 0; d < COVER_SECTORS; d++) if (mask[d]) n++;
+    unsigned int m = (unsigned int)mask & ((1u << COVER_SECTORS) - 1u);
+    while (m) { m &= (m - 1u); n++; }
     return n;
 }
 
@@ -135,8 +198,39 @@ inline int CoverTierForPopcount(int popcount)
 inline bool CoverPointBlocks(const CoverPoint &cp, const Vector &threatPos, bool ducked)
 {
     int sec = CoverSectorFor(cp.pos, threatPos);
-    if (cp.blockMask[sec]) return true;
-    return ducked && cp.crouchMask[sec] != 0;
+    if (CoverMaskHas(cp.blockMask, sec)) return true;
+    return ducked && CoverMaskHas(cp.crouchMask, sec);
+}
+
+// Determine whether an arrived bot should duck behind cover this tick.
+// - Tall/standing cover: stay standing when healthy/loaded/unsuppressed; duck when hurt/reloading/suppressed.
+// - Low cover (sandbags/crates): duck when hurt/reloading/suppressed or out of aim range;
+//   when healthy and loaded with an aimable threat, cycle brief standing peeks (1.5s up, 1.2s down).
+inline bool CoverShouldDuck(bool isLowCover, bool hurt, bool reloading,
+                            bool suppressed, bool allowAim, float now,
+                            float &peekUntil, float &nextPeek)
+{
+    const bool defensive = hurt || reloading || suppressed;
+    if (!isLowCover)
+    {
+        peekUntil = 0.0f;
+        return defensive;
+    }
+    if (defensive || !allowAim)
+    {
+        peekUntil = 0.0f;
+        if (nextPeek < now + 0.8f) nextPeek = now + 0.8f;
+        return true;
+    }
+    if (now < peekUntil)
+        return false; // actively peeking upright to return fire over low cover
+    if (now >= nextPeek)
+    {
+        peekUntil = now + 1.5f;
+        nextPeek = peekUntil + 1.2f;
+        return false;
+    }
+    return true;
 }
 
 // ============================================================================
@@ -576,6 +670,11 @@ private:
     Vector m_coverSpot;
     bool   m_haveCover;
     float  m_coverUntil;       // re-evaluate cover choice after this time
+    float  m_nextExposedCheck; // 5 Hz throttle for proactive IsPositionExposed()
+    bool   m_lastExposed;
+    Vector m_lastExposedPos;
+    float  m_coverPeekUntil;   // low-cover standing peek end time
+    float  m_coverNextPeek;    // earliest time to start next low-cover peek
 
     // weapons
     const void *m_wp;          // cached WeaponProfile* for the held weapon
@@ -807,7 +906,7 @@ bool   m_chosenCoverIsLow;  // true if accepted cover is low-only (crate/sandbag
     bool  FindCover(const Vector &threat, Vector &out) const; // nearby spot hidden from threat
     bool  IsPositionExposed(const Vector &myPos, const Vector &threatPos) const;
 float EvaluateCover(const CoverPoint &cp, const Vector &threatPos) const;
-bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow = 0);
+bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow = 0, float maxDistOverride = 0.0f);
     void  ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd, float &side,
                              int &buttons); // shared nav/combat spacing + choke queue
     void  ApplyCrowdSteeringClassic(float moveYaw, float viewYaw, float &fwd,
@@ -847,7 +946,6 @@ public:
         m_coverGridW = m_coverGridH = 0;
         m_coverGridMinX = m_coverGridMinY = 0.0f;
         m_coverGridStart = 0;
-        m_coverGridCells = 0;
         // Test-only override for the cover-point capacity (see Task 4). Zero
         // means "derive the capacity from the nav mesh" (the production path).
         m_coverCapacityOverride = 0;
@@ -981,15 +1079,14 @@ struct CoverPoint *m_coverPoints;
 float   *m_coverOwnedSince;
 
     // ---- Cover spatial index ------------------------------------------------
-    // Uniform grid over cover-point positions. IsPositionExposed visits only
-    // the cells its 75u probe disc overlaps instead of scanning every point.
-    // Built by BuildCoverGrid (called from BuildCoverDatabase), freed by
-    // FreeCoverGrid. m_coverGridCells == 0 means "no index"; consumers fall
+    // Uniform grid over cover-point positions. BuildCoverGrid reorders
+    // m_coverPoints directly into cell order so every spatial query sweeps a
+    // contiguous slice [m_coverGridStart[c], m_coverGridStart[c+1]) with zero
+    // index indirection. m_coverGridStart == 0 means "no index"; consumers fall
     // back to a linear scan.
     int    m_coverGridW, m_coverGridH;
     float  m_coverGridMinX, m_coverGridMinY;
-    int   *m_coverGridStart;   // W*H+1 prefix offsets into m_coverGridCells
-    int   *m_coverGridCells;   // cover-point indices, grouped by cell
+    int   *m_coverGridStart;   // W*H+1 prefix offsets directly into m_coverPoints
     void   BuildCoverGrid();
     void   FreeCoverGrid();
     int CoverGridCellX(float x) const

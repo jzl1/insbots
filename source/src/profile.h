@@ -30,6 +30,8 @@ enum InsProfBucket
     INSPROF_THINK,          // per-bot Think
     INSPROF_THINKALIVE,     // per-bot ThinkAlive
     INSPROF_VEHICLE,        // vehicle-avoidance probe
+    INSPROF_COVER_EXPOSED,  // IsPositionExposed grid probe
+    INSPROF_COVER_CHOOSE,   // ChooseCoverSpot candidate search
     INSPROF_BUCKET_COUNT
 };
 

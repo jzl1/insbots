@@ -66,6 +66,11 @@ void CInsBot::ResetDefaults()
     m_sniperArea = -1;
     m_sniperObj = -1;
     m_ownedCoverIdx = -1;
+    m_nextExposedCheck = 0.0f;
+    m_lastExposed = true;
+    m_lastExposedPos = Vector(0, 0, 0);
+    m_coverPeekUntil = 0.0f;
+    m_coverNextPeek = 0.0f;
     m_steerBaseTime = -1000.0f;
     m_vehicleBaseTime = -1000.0f;
     m_crowdGraceCacheCursor = -1;

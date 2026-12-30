@@ -327,6 +327,8 @@ void CInsBot::ThinkDeadReset(float now)
     m_wantAds = false;
     m_crouchFireUntil = 0; m_haveCover = false;
     m_chosenCoverTier = 0; m_chosenCoverIsLow = false;
+    m_nextExposedCheck = 0.0f; m_lastExposed = true; m_lastExposedPos = Vector(0, 0, 0);
+    m_coverPeekUntil = 0.0f; m_coverNextPeek = 0.0f;
     g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
     m_recoilRise = 0; m_burstShots = 0; m_wp = 0; m_wpToggledMode = false; m_wpName[0] = 0;
     m_primaryWeaponName[0] = 0;
@@ -1705,12 +1707,22 @@ void CInsBot::ThinkAlive()
             // If this is a squad follower whose leader has moved far ahead (> 400u),
             // do not anchor in cover: prioritize keeping up with the leader.
             bool squadTetherBroken = false;
-            if (IsSquadFollower())
+            if (IsSquadFollower() && m_squadLeaderIndex >= 1 && m_squadLeaderIndex <= gpGlobals->maxClients)
             {
-                edict_t *le = engine->PEntityOfEntIndex(m_squadLeaderIndex);
-                IPlayerInfo *lpi = (le && !le->IsFree()) ? playerinfomanager->GetPlayerInfo(le) : 0;
-                if (lpi && xyd(pos, lpi->GetAbsOrigin()) > 400.0f)
-                    squadTetherBroken = true;
+                if (g_FramePlayerTick == gpGlobals->tickcount && g_FramePlayers[m_squadLeaderIndex].connected)
+                {
+                    const Vector &lp = g_FramePlayers[m_squadLeaderIndex].origin;
+                    float dx = pos.x - lp.x, dy = pos.y - lp.y;
+                    if (dx * dx + dy * dy > 400.0f * 400.0f)
+                        squadTetherBroken = true;
+                }
+                else
+                {
+                    edict_t *le = engine->PEntityOfEntIndex(m_squadLeaderIndex);
+                    IPlayerInfo *lpi = (le && !le->IsFree()) ? playerinfomanager->GetPlayerInfo(le) : 0;
+                    if (lpi && xyd(pos, lpi->GetAbsOrigin()) > 400.0f)
+                        squadTetherBroken = true;
+                }
             }
 
             if (!squadTetherBroken)
@@ -1722,7 +1734,16 @@ void CInsBot::ThinkAlive()
                 else if (losNow && dist > 250.0f)
                 {
                     Vector threat = pi ? pi->GetAbsOrigin() : m_enemyLastPos;
-                    if (IsPositionExposed(pos, threat))
+                    float mdx = pos.x - m_lastExposedPos.x;
+                    float mdy = pos.y - m_lastExposedPos.y;
+                    if (now >= m_nextExposedCheck || now < m_nextExposedCheck - 1.0f
+                        || mdx * mdx + mdy * mdy > 24.0f * 24.0f)
+                    {
+                        m_lastExposed = IsPositionExposed(pos, threat);
+                        m_lastExposedPos = pos;
+                        m_nextExposedCheck = now + 0.20f;
+                    }
+                    if (m_lastExposed)
                         proactiveCover = true;
                 }
             }
@@ -1822,6 +1843,23 @@ void CInsBot::ThinkAlive()
                 Vector threat = losNow ? pi->GetAbsOrigin() : m_enemyLastPos;
                 if (now > m_coverUntil)
                 {
+                    // Current-spot retention: if already arrived at our owned
+                    // cover spot and it still blocks the active threat, stay put
+                    // instead of re-querying and cover-hopping every 3s.
+                    bool keepCurrentCover = false;
+                    if (m_haveCover && insbot_cover_v2.GetBool() && m_ownedCoverIdx >= 0)
+                    {
+                        const CoverPoint *ownedCp = g_Bots.CoverAt(m_ownedCoverIdx);
+                        if (ownedCp && xyd(pos, m_coverSpot) <= 44.0f
+                            && CoverPointBlocks(*ownedCp, threat, m_chosenCoverIsLow || ((m_lastButtons & IN_DUCK) != 0)))
+                        {
+                            keepCurrentCover = true;
+                            m_coverUntil = now + 2.0f;
+                        }
+                    }
+
+                    if (!keepCurrentCover)
+                    {
                     bool hadCover = m_haveCover;
                     bool found = false;
                     int  chosenTier = COVER_NONE;
@@ -1831,23 +1869,11 @@ void CInsBot::ThinkAlive()
                         int t = COVER_NONE;
                         Vector spotTmp;
                         bool lowTmp = false;
-                        if (ChooseCoverSpot(threat, spotTmp, t, &lowTmp))
+                        if (ChooseCoverSpot(threat, spotTmp, t, &lowTmp, proactiveCover ? 350.0f : 0.0f))
                         {
-                            float candDist = xyd(pos, spotTmp);
-                            if (proactiveCover && candDist > 350.0f)
-                            {
-                                g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
-                                found = false;
-                                if (insbot_debug.GetBool())
-                                    BotDbg("[insbots] %s COVER rejected candDist=%.0f > 350u (open field fallback to crouch)\n",
-                                           m_name, candDist);
-                            }
-                            else
-                            {
-                                m_coverSpot = spotTmp;
-                                chosenLow = lowTmp;
-                                found = true;
-                            }
+                            m_coverSpot = spotTmp;
+                            chosenLow = lowTmp;
+                            found = true;
                         }
                         chosenTier = t;
                     }
@@ -1859,13 +1885,19 @@ void CInsBot::ThinkAlive()
                     {
                         m_haveCover = true; m_coverUntil = now + 3.0f;
                         m_chosenCoverTier = chosenTier; m_chosenCoverIsLow = chosenLow;
-                        if (!hadCover) Say(VOX_COVER);   // announce only on taking cover, not each refresh
+                        if (!hadCover)
+                        {
+                            m_coverPeekUntil = 0.0f;
+                            m_coverNextPeek = now + 0.6f;
+                            Say(VOX_COVER);   // announce only on taking cover, not each refresh
+                        }
                     }
                     else
                     {
                         m_haveCover = false;
                         m_chosenCoverTier = 0;
                         m_chosenCoverIsLow = false;
+                        m_coverPeekUntil = 0.0f; m_coverNextPeek = 0.0f;
                         m_coverUntil = now + 1.0f; // Throttle re-queries for 1.0s
                         // Open-field fallback: if proactive cover failed (no cover within 350u),
                         // drop to crouch in place to minimize silhouette while firing.
@@ -1875,6 +1907,7 @@ void CInsBot::ThinkAlive()
                             if (insbot_debug.GetBool())
                                 BotDbg("[insbots] %s COVER fallback: crouched in place (no cover within 350u)\n", m_name);
                         }
+                    }
                     }
                 }
                 if (m_haveCover)
@@ -1898,13 +1931,21 @@ void CInsBot::ThinkAlive()
                         if (insbot_ironsights.GetBool() && allowAim && (dist > 300.0f) && !IsHoldingM203())
                             m_wantAds = true;
                     }
-                    // Run upright TO cover, duck only once near it.
-                    // Low cover gets the full 56u duck radius; all other cover
-                    // ducks at the 40u arrival threshold only.
+                    // Run upright TO cover; once near it, use stance appropriate
+                    // to cover height: tall cover stays upright unless defensive
+                    // (hurt/reloading/suppressed), while low cover cycles brief
+                    // standing peeks to return fire over sandbags/crates.
                     {
                         float duckRadius = (insbot_cover_v2.GetBool() && m_chosenCoverIsLow) ? 56.0f : 40.0f;
                         if (coverDist < duckRadius)
-                            buttons |= IN_DUCK;
+                        {
+                            if (CoverShouldDuck(m_chosenCoverIsLow, hurt, reloadActive,
+                                                suppressed, allowAim, now,
+                                                m_coverPeekUntil, m_coverNextPeek))
+                            {
+                                buttons |= IN_DUCK;
+                            }
+                        }
                     }
 
                     static float s_lastCoverDbg[64];
@@ -3341,13 +3382,12 @@ void CInsBot::DebugDraw()
     {
         float coverScanR = 300.0f;
         float coverRSq = coverScanR * coverScanR;
-        for (int ci = 0; ci < g_Bots.CoverCount() && ci < 2000; ++ci)
+        auto drawCoverPt = [&](const CoverPoint *cp)
         {
-            const CoverPoint *cp = g_Bots.CoverAt(ci);
-            if (!cp) continue;
+            if (!cp) return;
             Vector d = cp->pos - pos;
-            if (d.x*d.x + d.y*d.y + d.z*d.z > coverRSq) continue;
-            if (m_haveCover && cp->pos.x == m_coverSpot.x && cp->pos.y == m_coverSpot.y) continue;
+            if (d.x*d.x + d.y*d.y + d.z*d.z > coverRSq) return;
+            if (m_haveCover && cp->pos.x == m_coverSpot.x && cp->pos.y == m_coverSpot.y) return;
 
             int cr, cg, cb;
             switch (cp->tier) {
@@ -3361,6 +3401,29 @@ void CInsBot::DebugDraw()
             Vector t4 = cp->pos + Vector(0, 6,4);
             DrawLineTW(t1, t2, cr, cg, cb, dur);
             DrawLineTW(t3, t4, cr, cg, cb, dur);
+        };
+        if (g_Bots.m_coverGridStart && g_Bots.m_coverGridW > 0 && g_Bots.m_coverGridH > 0)
+        {
+            int x0 = g_Bots.CoverGridCellX(pos.x - coverScanR);
+            int x1 = g_Bots.CoverGridCellX(pos.x + coverScanR);
+            int y0 = g_Bots.CoverGridCellY(pos.y - coverScanR);
+            int y1 = g_Bots.CoverGridCellY(pos.y + coverScanR);
+            for (int gy = y0; gy <= y1; gy++)
+            {
+                int rowBase = gy * g_Bots.m_coverGridW;
+                for (int gx = x0; gx <= x1; gx++)
+                {
+                    int cell = rowBase + gx;
+                    for (int ci = g_Bots.m_coverGridStart[cell], end = g_Bots.m_coverGridStart[cell + 1];
+                         ci < end; ++ci)
+                        drawCoverPt(&g_Bots.m_coverPoints[ci]);
+                }
+            }
+        }
+        else
+        {
+            for (int ci = 0; ci < g_Bots.CoverCount() && ci < 2000; ++ci)
+                drawCoverPt(g_Bots.CoverAt(ci));
         }
     }
     // path

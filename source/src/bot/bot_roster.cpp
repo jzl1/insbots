@@ -2136,6 +2136,8 @@ void CBotRoster::BuildCoverDatabase()
         return;
     }
 
+    float tStart = engine ? engine->Time() : 0.0f;
+
     float rayLen = insbot_cover_ray_len.GetFloat();
     float cutoff = insbot_cover_ray_cutoff.GetFloat();
     if (rayLen < 50.0f) rayLen = 50.0f;
@@ -2148,36 +2150,50 @@ void CBotRoster::BuildCoverDatabase()
     int maxPts = (m_coverCapacityOverride > 0) ? m_coverCapacityOverride
                                                : areaTotal * 5;
     m_coverPoints = (CoverPoint *)malloc(sizeof(CoverPoint) * maxPts);
-    m_coverOwnerSlot = (short *)malloc(sizeof(short) * maxPts);
-    m_coverOwnedSince = (float *)malloc(sizeof(float) * maxPts);
-    if (!m_coverPoints || !m_coverOwnerSlot || !m_coverOwnedSince)
+    if (!m_coverPoints)
     {
         Msg("[insbots] cover db: malloc failed (%d points capacity)\n", maxPts);
-        free(m_coverPoints); free(m_coverOwnerSlot); free(m_coverOwnedSince);
-        m_coverPoints = 0; m_coverOwnerSlot = 0; m_coverOwnedSince = 0;
         return;
     }
     m_coverCapacity = maxPts;
-    for (int i = 0; i < maxPts; i++) { m_coverOwnerSlot[i] = -1; m_coverOwnedSince[i] = 0.0f; }
 
     int spawnSkipped = 0;
     int samplesTried = 0;
     bool capacityHit = false;
     int popHist[COVER_SECTORS + 1] = {0};
-    static const float SAMPLE_FRAC[5][2] =
+    static const float SAMPLE_5[5][2] =
     {
         { 0.5f, 0.5f },   // centre
         { 0.15f,0.15f },  { 0.85f,0.15f },
         { 0.15f,0.85f },  { 0.85f,0.85f }
     };
+    static const float SAMPLE_3X[3][2] =
+    {
+        { 0.5f, 0.5f }, { 0.15f, 0.5f }, { 0.85f, 0.5f }
+    };
+    static const float SAMPLE_3Y[3][2] =
+    {
+        { 0.5f, 0.5f }, { 0.5f, 0.15f }, { 0.5f, 0.85f }
+    };
+    static const float SAMPLE_1[1][2] =
+    {
+        { 0.5f, 0.5f }
+    };
 
-    // Precompute spawn-zone flags and sector unit vectors once before the
-    // ~125k-sample loop.
+    // Precompute spawn-zone bounding boxes and sector unit vectors once before
+    // the sampling loop.
     int objCount = g_Objectives.Count();
     if (objCount > INSOBJ_MAX) objCount = INSOBJ_MAX;
-    bool objIsSpawn[INSOBJ_MAX];
+    const ObjPoint *spawnZones[INSOBJ_MAX];
+    int spawnZoneCount = 0;
     for (int j = 0; j < objCount; ++j)
-        objIsSpawn[j] = g_Objectives.IsSpawnZone(j, 1) || g_Objectives.IsSpawnZone(j, 2);
+    {
+        if (g_Objectives.IsSpawnZone(j, 1) || g_Objectives.IsSpawnZone(j, 2))
+        {
+            const ObjPoint *op2 = g_Objectives.Get(j);
+            if (op2) spawnZones[spawnZoneCount++] = op2;
+        }
+    }
 
     Vector sectorDirs[COVER_SECTORS];
     for (int d = 0; d < COVER_SECTORS; ++d)
@@ -2186,73 +2202,103 @@ void CBotRoster::BuildCoverDatabase()
         sectorDirs[d] = Vector(cosf(yr), sinf(yr), 0.0f);
     }
 
+    // Use MASK_OPAQUE (CONTENTS_SOLID|CONTENTS_MOVEABLE|CONTENTS_OPAQUE) rather
+    // than MASK_PLAYERSOLID_BRUSHONLY so invisible playerclips, grates, and glass
+    // windows are not treated as hard bullet/LOS cover.
+    const unsigned int coverTraceMask = MASK_OPAQUE;
     CTraceFilterWorldAndPropsOnly wf;
     Ray_t ray; trace_t tr;
 
-    for (int ai = 0; ai < g_NavMesh.Count(); ++ai)
+    for (int ai = 0; ai < areaTotal; ++ai)
     {
         if (capacityHit) break;
         const NavAreaData *A = g_NavMesh.Area(ai);
         if (!A) continue;
 
+        bool areaFullyInSpawn = false;
+        bool areaOverlapsSpawn = false;
+        for (int j = 0; j < spawnZoneCount; ++j)
+        {
+            const ObjPoint *sz = spawnZones[j];
+            if (A->hi.x < sz->minX || A->lo.x > sz->maxX ||
+                A->hi.y < sz->minY || A->lo.y > sz->maxY)
+                continue;
+            areaOverlapsSpawn = true;
+            if (A->lo.x >= sz->minX && A->hi.x <= sz->maxX &&
+                A->lo.y >= sz->minY && A->hi.y <= sz->maxY)
+            {
+                areaFullyInSpawn = true;
+                break;
+            }
+        }
+
         float w = A->hi.x - A->lo.x;
         float hh = A->hi.y - A->lo.y;
 
-        for (int smp = 0; smp < 5; ++smp)
+        // Adaptive sampling: tiny/narrow areas do not benefit from 4 corners
+        // packed 15-30u from the center; reducing redundant samples speeds up
+        // build time, shrinks memory, and lowers runtime candidate density.
+        const float (*sampleTable)[2];
+        int sampleCount;
+        const float kSmallAxis = 72.0f;
+        if (w < kSmallAxis && hh < kSmallAxis)      { sampleTable = SAMPLE_1;  sampleCount = 1; }
+        else if (w < kSmallAxis)                    { sampleTable = SAMPLE_3Y; sampleCount = 3; }
+        else if (hh < kSmallAxis)                   { sampleTable = SAMPLE_3X; sampleCount = 3; }
+        else                                        { sampleTable = SAMPLE_5;  sampleCount = 5; }
+
+        if (areaFullyInSpawn) { spawnSkipped += sampleCount; continue; }
+
+        for (int smp = 0; smp < sampleCount; ++smp)
         {
-            Vector C(A->lo.x + w * SAMPLE_FRAC[smp][0],
-                     A->lo.y + hh * SAMPLE_FRAC[smp][1],
+            Vector C(A->lo.x + w * sampleTable[smp][0],
+                     A->lo.y + hh * sampleTable[smp][1],
                      A->center.z);
 
-            bool insideSpawnZone = false;
-            for (int j = 0; j < objCount; ++j)
+            if (areaOverlapsSpawn)
             {
-                if (!objIsSpawn[j]) continue;
-                const ObjPoint *op2 = g_Objectives.Get(j);
-                if (!op2) continue;
-                if (C.x >= op2->minX && C.x <= op2->maxX && C.y >= op2->minY && C.y <= op2->maxY)
+                bool insideSpawnZone = false;
+                for (int j = 0; j < spawnZoneCount; ++j)
                 {
-                    insideSpawnZone = true;
-                    break;
+                    const ObjPoint *sz = spawnZones[j];
+                    if (C.x >= sz->minX && C.x <= sz->maxX && C.y >= sz->minY && C.y <= sz->maxY)
+                    {
+                        insideSpawnZone = true;
+                        break;
+                    }
                 }
+                if (insideSpawnZone) { spawnSkipped++; continue; }
             }
-            if (insideSpawnZone) { spawnSkipped++; continue; }
 
-            unsigned char blockMask[COVER_SECTORS] = {0};
-            unsigned char crouchMask[COVER_SECTORS] = {0};
-            bool anyTallBlock = false;
+            unsigned short blockMask = 0;
+            unsigned short crouchMask = 0;
 
             bool sampleInSolid = false;
             for (int d = 0; d < COVER_SECTORS; ++d)
             {
                 const Vector &dir = sectorDirs[d];
+                const unsigned short bit = (unsigned short)(1u << d);
 
                 Vector eyeS = C + Vector(0, 0, 58);
                 ray.Init(eyeS, eyeS + dir * rayLen);
-                enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &wf, &tr);
+                enginetrace->TraceRay(ray, coverTraceMask, &wf, &tr);
                 if (tr.startsolid || tr.allsolid) { sampleInSolid = true; break; }
-                float distS = tr.fraction * rayLen;
-                blockMask[d] = (distS < cutoff) ? 1 : 0;
-                if (blockMask[d]) anyTallBlock = true;
+                if (tr.fraction * rayLen < cutoff)
+                    blockMask |= bit;
 
                 Vector eyeC = C + Vector(0, 0, 34);
                 ray.Init(eyeC, eyeC + dir * rayLen);
-                enginetrace->TraceRay(ray, MASK_PLAYERSOLID_BRUSHONLY, &wf, &tr);
+                enginetrace->TraceRay(ray, coverTraceMask, &wf, &tr);
                 if (tr.startsolid || tr.allsolid) { sampleInSolid = true; break; }
-                float distC = tr.fraction * rayLen;
-                crouchMask[d] = (distC < cutoff) ? 1 : 0;
+                if (tr.fraction * rayLen < cutoff)
+                    crouchMask |= bit;
             }
-            if (sampleInSolid) continue;   // skip to next sample point
+            if (sampleInSolid) continue;
 
             int popcount = CoverMaskPopcount(blockMask);
             int crouchPopcount = CoverMaskPopcount(crouchMask);
             samplesTried++;
             popHist[popcount]++;
 
-            // Fix H-1: accept low cover. When standing rays show little occlusion
-            // but crouch rays are mostly blocked, this is a sandbag/crate-style
-            // low cover point: store it with tier from crouch protection and
-            // isLowOnly = 1 so combat prefers standing fire positions.
             int tier = CoverTierForPopcount(popcount);
             bool lowOnly = false;
             if (tier == COVER_NONE)
@@ -2262,9 +2308,6 @@ void CBotRoster::BuildCoverDatabase()
                 lowOnly = true;
             }
 
-            // Hard ceiling: maxPts is exactly areaTotal*5, which is the largest
-            // possible sample count rather than a margin, so a future extra
-            // insertion site would overrun the allocation silently.
             if (m_coverCount >= m_coverCapacity)
             {
                 capacityHit = true;
@@ -2273,34 +2316,61 @@ void CBotRoster::BuildCoverDatabase()
 
             CoverPoint &dst = m_coverPoints[m_coverCount];
             dst.pos = C;
-            memcpy(dst.blockMask, blockMask, sizeof(dst.blockMask));
-            memcpy(dst.crouchMask, crouchMask, sizeof(dst.crouchMask));
-            dst.tier = tier;
-            dst.isLowOnly = lowOnly ? 1 : 0;
             dst.areaIdx = ai;
+            dst.blockMask = blockMask;
+            dst.crouchMask = crouchMask;
+            dst.tier = (unsigned char)tier;
+            dst.isLowOnly = lowOnly ? 1 : 0;
+            dst.pad = 0;
             m_coverCount++;
         }
     }
 
-Msg("[insbots] cover db built: %d pts / %d areas (%d samples tried, %d spawn-skipped)%s\n",
-        m_coverCount, areaTotal, samplesTried, spawnSkipped,
+    // Index and sort m_coverPoints directly into grid-cell order (shrink-to-fit).
+    BuildCoverGrid();
+
+    if (m_coverCount > 0)
+    {
+        m_coverOwnerSlot = (short *)malloc(sizeof(short) * m_coverCount);
+        m_coverOwnedSince = (float *)malloc(sizeof(float) * m_coverCount);
+        if (m_coverOwnerSlot && m_coverOwnedSince)
+        {
+            for (int i = 0; i < m_coverCount; i++)
+            {
+                m_coverOwnerSlot[i] = -1;
+                m_coverOwnedSince[i] = 0.0f;
+            }
+        }
+        else
+        {
+            if (m_coverOwnerSlot) { free(m_coverOwnerSlot); m_coverOwnerSlot = 0; }
+            if (m_coverOwnedSince) { free(m_coverOwnedSince); m_coverOwnedSince = 0; }
+        }
+    }
+
+    float buildMs = engine ? ((engine->Time() - tStart) * 1000.0f) : 0.0f;
+    unsigned int totalBytes = (unsigned int)m_coverCount * (unsigned int)(sizeof(CoverPoint) + sizeof(short) + sizeof(float))
+                            + (m_coverGridStart ? (unsigned int)(m_coverGridW * m_coverGridH + 1) * (unsigned int)sizeof(int) : 0u);
+    Msg("[insbots] cover db built: %d pts / %d areas (%d samples tried, %d spawn-skipped, %.1f ms, %u KB)%s\n",
+        m_coverCount, areaTotal, samplesTried, spawnSkipped, buildMs, (totalBytes + 1023u) / 1024u,
         capacityHit ? " [CAPACITY REACHED - points dropped]" : "");
     BotDbg("[insbots] popcount histogram:");
     for (int i = 0; i <= COVER_SECTORS; i++) BotDbg(" [%d]=%d", i, popHist[i]);
     BotDbg("\n");
-
-    // Index the points just stored. Must come after the loop so the grid and
-    // the database always describe the same set.
-    BuildCoverGrid();
 }
 
-// Build the uniform grid over cover-point positions with a counting sort:
-// count per cell, prefix-sum, then scatter. O(points + cells) with no
-// per-point allocation, which matters because this runs on every map load.
+// Build the uniform grid over cover-point positions with a counting sort that
+// scatters m_coverPoints directly into grid-cell order (shrink-to-fit to
+// m_coverCount, eliminating the old m_coverGridCells indirection array).
 void CBotRoster::BuildCoverGrid()
 {
     FreeCoverGrid();
-    if (m_coverCount <= 0 || !m_coverPoints) return;
+    if (m_coverCount <= 0 || !m_coverPoints)
+    {
+        if (m_coverPoints) { free(m_coverPoints); m_coverPoints = 0; }
+        m_coverCapacity = 0;
+        return;
+    }
 
     float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
     for (int i = 0; i < m_coverCount; i++)
@@ -2331,24 +2401,31 @@ void CBotRoster::BuildCoverGrid()
     }
     for (int i = 1; i <= cells; i++) m_coverGridStart[i] += m_coverGridStart[i - 1];
 
-    m_coverGridCells = (int *)malloc(sizeof(int) * m_coverCount);
-    if (!m_coverGridCells) { FreeCoverGrid(); return; }
+    CoverPoint *sorted = (CoverPoint *)malloc(sizeof(CoverPoint) * m_coverCount);
     int *cursor = (int *)malloc(sizeof(int) * cells);
-    if (!cursor) { FreeCoverGrid(); return; }
+    if (!sorted || !cursor)
+    {
+        if (sorted) free(sorted);
+        if (cursor) free(cursor);
+        FreeCoverGrid();
+        return;
+    }
     for (int i = 0; i < cells; i++) cursor[i] = m_coverGridStart[i];
     for (int i = 0; i < m_coverCount; i++)
     {
         int c = CoverGridCellY(m_coverPoints[i].pos.y) * m_coverGridW
               + CoverGridCellX(m_coverPoints[i].pos.x);
-        m_coverGridCells[cursor[c]++] = i;
+        sorted[cursor[c]++] = m_coverPoints[i];
     }
     free(cursor);
+    free(m_coverPoints);
+    m_coverPoints = sorted;
+    m_coverCapacity = m_coverCount;
 }
 
 void CBotRoster::FreeCoverGrid()
 {
     if (m_coverGridStart) { free(m_coverGridStart); m_coverGridStart = 0; }
-    if (m_coverGridCells) { free(m_coverGridCells); m_coverGridCells = 0; }
     m_coverGridW = m_coverGridH = 0;
     m_coverGridMinX = m_coverGridMinY = 0.0f;
 }

@@ -162,7 +162,9 @@ void InsProf_TickImpl()
         "capcommit",
         "think",
         "thinkalive",
-        "vehicle"
+        "vehicle",
+        "cover_exposed",
+        "cover_choose"
     };
 
     double frames = (double)(s_winFrames ? s_winFrames : 1);

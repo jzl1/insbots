@@ -118,19 +118,17 @@ static void Test_RayBearingsSelfBin()
 
 static void Test_Popcount()
 {
-    unsigned char m[COVER_SECTORS];
-    for (int i = 0; i < COVER_SECTORS; i++) m[i] = 0;
+    unsigned short m = 0;
     Check(CoverMaskPopcount(m) == 0, "an all-zero mask counts 0");
 
-    for (int i = 0; i < COVER_SECTORS; i++) m[i] = 1;
+    m = (unsigned short)((1u << COVER_SECTORS) - 1u);
     Check(CoverMaskPopcount(m) == COVER_SECTORS, "an all-one mask counts every sector");
 
-    for (int i = 0; i < COVER_SECTORS; i++) m[i] = 0;
-    m[0] = 1;
-    m[COVER_SECTORS - 1] = 1;
+    m = (unsigned short)((1u << 0) | (1u << (COVER_SECTORS - 1)));
     Check(CoverMaskPopcount(m) == 2, "popcount is position-independent");
 
-    for (int i = 0; i < COVER_SECTORS; i++) m[i] = (i & 1) ? 1 : 0;
+    m = 0;
+    for (int i = 0; i < COVER_SECTORS; i++) if (i & 1) m |= (unsigned short)(1u << i);
     Check(CoverMaskPopcount(m) == COVER_SECTORS / 2, "an alternating mask counts half");
 }
 
@@ -155,9 +153,10 @@ static void Test_TierThresholds()
 static void Test_MaskGeometry()
 {
     CoverPoint cp;
-    Check(sizeof(cp.blockMask) == COVER_SECTORS, "blockMask has one byte per sector");
-    Check(sizeof(cp.crouchMask) == COVER_SECTORS, "crouchMask has one byte per sector");
+    Check(sizeof(cp.blockMask) * 8 >= COVER_SECTORS, "blockMask has at least one bit per sector");
+    Check(sizeof(cp.crouchMask) * 8 >= COVER_SECTORS, "crouchMask has at least one bit per sector");
     Check(sizeof(cp.blockMask) == sizeof(cp.crouchMask), "both masks are the same size");
+    Check(sizeof(CoverPoint) == 24, "CoverPoint is compactly packed to 24 bytes");
 }
 
 static void Test_BlocksPredicate()
@@ -171,21 +170,54 @@ static void Test_BlocksPredicate()
     Check(!CoverPointBlocks(cp, threat, false), "an empty mask blocks nothing while standing");
     Check(!CoverPointBlocks(cp, threat, true),  "an empty mask blocks nothing while ducked");
 
-    cp.blockMask[0] = 1;
+    cp.blockMask = (unsigned short)(1u << 0);
     Check(CoverPointBlocks(cp, threat, false), "a standing block stops a standing bot");
     Check(CoverPointBlocks(cp, threat, true),  "a standing block also stops a ducked bot");
 
-    cp.blockMask[0] = 0;
-    cp.crouchMask[0] = 1;
+    cp.blockMask = 0;
+    cp.crouchMask = (unsigned short)(1u << 0);
     Check(!CoverPointBlocks(cp, threat, false),
           "crouch-only cover does NOT stop a standing bot");
     Check(CoverPointBlocks(cp, threat, true),
           "crouch-only cover DOES stop a ducked bot");
 
-    cp.crouchMask[0] = 0;
-    cp.blockMask[(COVER_SECTORS / 2) % COVER_SECTORS] = 1;
+    cp.crouchMask = 0;
+    cp.blockMask = (unsigned short)(1u << ((COVER_SECTORS / 2) % COVER_SECTORS));
     Check(!CoverPointBlocks(cp, threat, false),
           "a block on the opposite bearing protects nothing");
+}
+
+static void Test_PeekAndPosture()
+{
+    float peekUntil = 0.0f, nextPeek = 0.0f;
+
+    // Tall/standing cover: stay upright when healthy/loaded/unsuppressed; duck when defensive
+    Check(!CoverShouldDuck(false, false, false, false, true, 10.0f, peekUntil, nextPeek),
+          "tall cover stays upright when healthy and loaded");
+    Check(CoverShouldDuck(false, true, false, false, true, 10.0f, peekUntil, nextPeek),
+          "tall cover ducks when hurt");
+    Check(CoverShouldDuck(false, false, true, false, true, 10.0f, peekUntil, nextPeek),
+          "tall cover ducks when reloading");
+    Check(CoverShouldDuck(false, false, false, true, true, 10.0f, peekUntil, nextPeek),
+          "tall cover ducks when suppressed");
+
+    // Low cover: defensive or no aimable target stays ducked
+    peekUntil = 0.0f; nextPeek = 10.6f;
+    Check(CoverShouldDuck(true, false, false, false, true, 10.2f, peekUntil, nextPeek),
+          "low cover stays ducked before nextPeek");
+    Check(!CoverShouldDuck(true, false, false, false, true, 10.6f, peekUntil, nextPeek),
+          "low cover pops up to peek once nextPeek is reached");
+    Check(!CoverShouldDuck(true, false, false, false, true, 11.5f, peekUntil, nextPeek),
+          "low cover stays upright during active 1.5s peek window");
+    Check(CoverShouldDuck(true, false, false, false, true, 12.2f, peekUntil, nextPeek),
+          "low cover ducks back down after peek window expires");
+    Check(!CoverShouldDuck(true, false, false, false, true, 13.4f, peekUntil, nextPeek),
+          "low cover starts next peek after 1.2s crouch interval");
+    Check(CoverShouldDuck(true, false, false, true, true, 13.6f, peekUntil, nextPeek),
+          "suppression immediately interrupts an active low-cover peek");
+    Check(peekUntil == 0.0f, "interrupted peek clears peekUntil");
+    Check(CoverShouldDuck(true, false, false, false, false, 20.0f, peekUntil, nextPeek),
+          "low cover stays ducked when target is out of aim range");
 }
 
 int main()
@@ -197,6 +229,7 @@ int main()
     Test_TierThresholds();
     Test_MaskGeometry();
     Test_BlocksPredicate();
+    Test_PeekAndPosture();
     printf("\npassed: %d  failed: %d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

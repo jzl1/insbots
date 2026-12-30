@@ -2,8 +2,8 @@
 // bot_cover.cpp - Cover System V2: exposure evaluation and spot selection.
 //
 // Works against the cover database built by CBotRoster::BuildCoverDatabase
-// (see bot_roster.cpp). The 8-sector masks there drive both the "am I exposed
-// right now" check and the scored search for a better spot.
+// (see bot_roster.cpp). The 12-sector bitmasks there drive both the "am I
+// exposed right now" check and the scored search for a better spot.
 // ============================================================================
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +21,7 @@
 #include "bot.h"
 #include "nav.h"
 #include "objective.h"
+#include "profile.h"
 #include "bot_internal.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
@@ -39,65 +40,71 @@ extern CfgVar                insbot_debug;
 
 bool CInsBot::IsPositionExposed(const Vector &myPos, const Vector &threatPos) const
 {
+    INSPROF_SCOPE(INSPROF_COVER_EXPOSED);
     if (!g_Bots.m_coverPoints || g_Bots.CoverCount() <= 0) return true;
 
     const float searchR = 75.0f;
+    const float searchRSq = searchR * searchR;
     const bool  ducked = (m_lastButtons & IN_DUCK) != 0;
 
-    // Fast path: only the grid cells the probe disc overlaps. The cell range is
-    // derived from the disc itself, so this visits exactly the candidate set the
-    // linear scan would - just without touching the rest of the database.
-    if (g_Bots.m_coverGridCells)
+    // Fast path: m_coverPoints is sorted by spatial grid cell, so each cell
+    // slice [start, end) is contiguous in memory with zero indirection.
+    if (g_Bots.m_coverGridStart && g_Bots.m_coverGridW > 0 && g_Bots.m_coverGridH > 0)
     {
         int cx0 = g_Bots.CoverGridCellX(myPos.x - searchR);
         int cx1 = g_Bots.CoverGridCellX(myPos.x + searchR);
         int cy0 = g_Bots.CoverGridCellY(myPos.y - searchR);
         int cy1 = g_Bots.CoverGridCellY(myPos.y + searchR);
+        const CoverPoint *pts = g_Bots.m_coverPoints;
         for (int cy = cy0; cy <= cy1; cy++)
+        {
+            int rowBase = cy * g_Bots.m_coverGridW;
             for (int cx = cx0; cx <= cx1; cx++)
             {
-                int c = cy * g_Bots.m_coverGridW + cx;
-                for (int k = g_Bots.m_coverGridStart[c];
-                     k < g_Bots.m_coverGridStart[c + 1]; k++)
+                int c = rowBase + cx;
+                for (int k = g_Bots.m_coverGridStart[c], end = g_Bots.m_coverGridStart[c + 1];
+                     k < end; k++)
                 {
-                    const CoverPoint *cp = g_Bots.CoverAt(g_Bots.m_coverGridCells[k]);
-                    if (!cp) continue;
-                    if (xyd(cp->pos, myPos) > searchR) continue;
-                    if (CoverPointBlocks(*cp, threatPos, ducked)) return false;
+                    const CoverPoint &cp = pts[k];
+                    float dz = cp.pos.z - myPos.z;
+                    if (dz > COVER_MAX_Z_DIFF || dz < -COVER_MAX_Z_DIFF) continue;
+                    float dx = cp.pos.x - myPos.x;
+                    float dy = cp.pos.y - myPos.y;
+                    if (dx * dx + dy * dy > searchRSq) continue;
+                    if (CoverPointBlocks(cp, threatPos, ducked)) return false;
                 }
             }
+        }
         return true;
     }
 
-    // Fallback: the index is absent (empty database, or a build that failed to
-    // allocate). Behaviour is identical, only slower.
-    for (int ci = 0; ci < g_Bots.CoverCount(); ci++)
+    // Fallback when grid index is absent.
+    const CoverPoint *pts = g_Bots.m_coverPoints;
+    const int n = g_Bots.CoverCount();
+    for (int ci = 0; ci < n; ci++)
     {
-        const CoverPoint *cp = g_Bots.CoverAt(ci);
-        if (!cp) continue;
-        if (xyd(cp->pos, myPos) > searchR) continue;
-
-        // If a nearby point blocks this bearing while standing, or if it is low
-        // cover and the bot is already ducked, the bot is not exposed in the open.
-        if (CoverPointBlocks(*cp, threatPos, ducked))
-            return false;
+        const CoverPoint &cp = pts[ci];
+        float dz = cp.pos.z - myPos.z;
+        if (dz > COVER_MAX_Z_DIFF || dz < -COVER_MAX_Z_DIFF) continue;
+        float dx = cp.pos.x - myPos.x;
+        float dy = cp.pos.y - myPos.y;
+        if (dx * dx + dy * dy > searchRSq) continue;
+        if (CoverPointBlocks(cp, threatPos, ducked)) return false;
     }
-    return true; // no protective cover point within 75u
+    return true; // no protective cover point within 75u on this floor
 }
 
 float CInsBot::EvaluateCover(const CoverPoint &cp, const Vector &threatPos) const
 {
     int sec = CoverSectorFor(cp.pos, threatPos);
-
-    float s = 0.0f;
-    if (cp.blockMask[sec]) s += 100.0f;         // full standing protection
-    else if (cp.crouchMask[sec]) s += 55.0f;    // protects if we duck behind it
-    else                     s -= 60.0f;        // exposed from this bearing
-    return s;
+    if (CoverMaskHas(cp.blockMask, sec))  return 100.0f;  // full standing protection
+    if (CoverMaskHas(cp.crouchMask, sec)) return 55.0f;   // protects if we duck behind it
+    return -60.0f;                                        // exposed from this bearing
 }
 
-bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow)
+bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow, float maxDistOverride)
 {
+    INSPROF_SCOPE(INSPROF_COVER_CHOOSE);
     if (!g_Bots.m_coverPoints || g_Bots.CoverCount() <= 0) return false;
 
     Vector pos = m_info ? m_info->GetAbsOrigin() : Vector(0,0,0);
@@ -136,6 +143,7 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     // ---- score candidates within search radius ----
     float maxReach = insbot_cover_max_reach.GetFloat();
     float effR = (searchR < maxReach) ? searchR : maxReach;
+    if (maxDistOverride > 0.0f && maxDistOverride < effR) effR = maxDistOverride;
     if (effR <= 0.0f) return false;
     float effRSq = effR * effR;
     float tierW = insbot_cover_tier_weight.GetFloat();
@@ -147,13 +155,14 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     // Hoist squad leader position outside the candidate loop.
     bool hasLeaderPos = false;
     Vector leaderPos(0, 0, 0);
-    float distLeaderToMe = 0.0f;
+    float distLeaderToMeSq = 0.0f;
     if (IsSquadFollower() && m_squadLeaderIndex >= 1 && m_squadLeaderIndex <= gpGlobals->maxClients)
     {
         if (g_FramePlayerTick == gpGlobals->tickcount && g_FramePlayers[m_squadLeaderIndex].connected)
         {
             leaderPos = g_FramePlayers[m_squadLeaderIndex].origin;
-            distLeaderToMe = xyd(pos, leaderPos);
+            float lx = pos.x - leaderPos.x, ly = pos.y - leaderPos.y;
+            distLeaderToMeSq = lx * lx + ly * ly;
             hasLeaderPos = true;
         }
         else
@@ -163,27 +172,79 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
             if (lpi2)
             {
                 leaderPos = lpi2->GetAbsOrigin();
-                distLeaderToMe = xyd(pos, leaderPos);
+                float lx = pos.x - leaderPos.x, ly = pos.y - leaderPos.y;
+                distLeaderToMeSq = lx * lx + ly * ly;
                 hasLeaderPos = true;
             }
         }
     }
 
-    bool hasPrimary = (primaryThreat.x != 0.0f || primaryThreat.y != 0.0f || primaryThreat.z != 0.0f);
-    float myT = xyd(pos, primaryThreat);
+    const int myRosterIdx = (int)(this - g_Bots.m_bots);
+    const int myOwnedIdx = m_ownedCoverIdx;
+
+    // Collect active cover spots held by other alive bots once per query so we
+    // can spread bots apart along walls instead of clustering on adjacent samples.
+    Vector occPos[64];
+    int occCount = 0;
+    const float maxOccRSq = (effR + 64.0f) * (effR + 64.0f);
+    for (int s = 0; s < 64; ++s)
+    {
+        if (s == myRosterIdx) continue;
+        const CInsBot &ob = g_Bots.m_bots[s];
+        if (!ob.m_inUse || ob.m_ownedCoverIdx < 0 || !ob.m_info || ob.m_info->IsDead()) continue;
+        const CoverPoint *ocp = g_Bots.CoverAt(ob.m_ownedCoverIdx);
+        if (!ocp) continue;
+        float odz = ocp->pos.z - pos.z;
+        if (odz > COVER_MAX_Z_DIFF + 64.0f || odz < -(COVER_MAX_Z_DIFF + 64.0f)) continue;
+        float odx = ocp->pos.x - pos.x, ody = ocp->pos.y - pos.y;
+        if (odx * odx + ody * ody <= maxOccRSq)
+            occPos[occCount++] = ocp->pos;
+    }
+
+    // O(1) nav component check rejects disconnected islands/rooftops immediately.
+    int myComp = -1;
+    if (g_NavMesh.IsLoaded())
+    {
+        int myArea = CurrentArea(pos);
+        if (myArea >= 0) myComp = g_NavMesh.ComponentForArea(myArea);
+    }
+
+    const bool hasPrimary = (primaryThreat.x != 0.0f || primaryThreat.y != 0.0f || primaryThreat.z != 0.0f);
+    const float myT = hasPrimary ? xyd(pos, primaryThreat) : 0.0f;
+    const float advThresh = myT - 48.0f;
+    const float advThreshSq = (hasPrimary && advThresh > 0.0f) ? (advThresh * advThresh) : -1.0f;
+    const float kHysteresisBonus = 25.0f;
+    const float kCrowdRejectSq = 32.0f * 32.0f;
+    const float kCrowdPenaltySq = 48.0f * 48.0f;
+    const float kCrowdPenalty = 50.0f;
+    const float maxExtraBonus = ((tierW > 0.0f) ? (tierW * 3.0f) : 0.0f)
+                              + ((hasLeaderPos && formBonus > 0.0f) ? formBonus : 0.0f)
+                              + kHysteresisBonus;
+
     float bestScore = minScore;
     int bestIdx = -1;
     float bestDist = 0.0f;
-    int myRosterIdx = (int)(this - g_Bots.m_bots);
+    const CoverPoint *pts = g_Bots.m_coverPoints;
 
     auto scoreCandidate = [&](int ci)
     {
-        const CoverPoint *cp = g_Bots.CoverAt(ci);
-        if (!cp) return;
+        const CoverPoint &cp = pts[ci];
+        const Vector &candPos = cp.pos;
 
-        Vector candPos = cp->pos;
-        float dSq = (candPos - pos).LengthSqr();
+        // Vertical floor gate: prevent picking upstairs/downstairs points through floors.
+        float dz = candPos.z - pos.z;
+        if (dz > COVER_MAX_Z_DIFF || dz < -COVER_MAX_Z_DIFF) return;
+
+        float dx = candPos.x - pos.x;
+        float dy = candPos.y - pos.y;
+        float dSq = dx * dx + dy * dy + dz * dz;
         if (dSq > effRSq) return;
+
+        if (myComp >= 0 && cp.areaIdx >= 0)
+        {
+            int cComp = g_NavMesh.ComponentForArea(cp.areaIdx);
+            if (cComp >= 0 && cComp != myComp) return;
+        }
 
         int ownerSlot = g_Bots.CoverOwnerSlot(ci);
         if (ownerSlot >= 0 && ownerSlot != myRosterIdx)
@@ -193,34 +254,72 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
             if (aliveAndUsed) return;
         }
 
-        float worst = 1e30f;
-        for (int ti = 0; ti < threatCount; ++ti)
+        float worst;
+        if (threatCount == 0)
         {
-            float sc = EvaluateCover(*cp, threats[ti]);
-            if (sc < worst) worst = sc;
+            worst = 0.0f;
         }
-        if (threatCount == 0) worst = 0.0f;
+        else
+        {
+            worst = 1e30f;
+            for (int ti = 0; ti < threatCount; ++ti)
+            {
+                float sc = EvaluateCover(cp, threats[ti]);
+                if (sc < worst)
+                {
+                    worst = sc;
+                    if (worst + maxExtraBonus <= bestScore) return;
+                }
+            }
+        }
 
-        if (hasPrimary)
+        if (advThreshSq > 0.0f)
         {
-            float dT = xyd(candPos, primaryThreat);
-            if (dT < myT - 48.0f) worst -= advP;
+            float tx = candPos.x - primaryThreat.x;
+            float ty = candPos.y - primaryThreat.y;
+            if (tx * tx + ty * ty < advThreshSq) worst -= advP;
         }
-        float dMeCand = sqrtf(dSq);
-        worst -= distW * dMeCand;
-        worst += tierW * cp->tier;
-        if (cp->isLowOnly) worst -= 15.0f;
+        worst += tierW * (float)cp.tier;
+        if (cp.isLowOnly) worst -= 15.0f;
+        if (ci == myOwnedIdx) worst += kHysteresisBonus;
         if (hasLeaderPos)
         {
-            if (xyd(candPos, leaderPos) < distLeaderToMe)
+            float lx = candPos.x - leaderPos.x;
+            float ly = candPos.y - leaderPos.y;
+            if (lx * lx + ly * ly < distLeaderToMeSq)
                 worst += formBonus;
+        }
+
+        // Upper-bound prune BEFORE sqrtf and de-crowding loop.
+        if (worst <= bestScore) return;
+
+        float dMeCand = sqrtf(dSq);
+        worst -= distW * dMeCand;
+        if (worst <= bestScore) return;
+
+        // De-crowd: avoid stacking on adjacent sample points next to another bot.
+        if (occCount > 0)
+        {
+            for (int oi = 0; oi < occCount; ++oi)
+            {
+                float oz = candPos.z - occPos[oi].z;
+                if (oz > 64.0f || oz < -64.0f) continue;
+                float ox = candPos.x - occPos[oi].x;
+                float oy = candPos.y - occPos[oi].y;
+                float odSq = ox * ox + oy * oy;
+                if (odSq < kCrowdRejectSq) return;
+                if (odSq < kCrowdPenaltySq)
+                {
+                    worst -= kCrowdPenalty;
+                    if (worst <= bestScore) return;
+                }
+            }
         }
 
         if (worst > bestScore) { bestScore = worst; bestIdx = ci; bestDist = dMeCand; }
     };
 
-    if (g_Bots.m_coverGridCells && g_Bots.m_coverGridStart
-        && g_Bots.m_coverGridW > 0 && g_Bots.m_coverGridH > 0)
+    if (g_Bots.m_coverGridStart && g_Bots.m_coverGridW > 0 && g_Bots.m_coverGridH > 0)
     {
         int x0 = g_Bots.CoverGridCellX(pos.x - effR);
         int x1 = g_Bots.CoverGridCellX(pos.x + effR);
@@ -232,14 +331,16 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
             for (int gx = x0; gx <= x1; gx++)
             {
                 int cell = rowBase + gx;
-                for (int k = g_Bots.m_coverGridStart[cell]; k < g_Bots.m_coverGridStart[cell + 1]; k++)
-                    scoreCandidate(g_Bots.m_coverGridCells[k]);
+                for (int ci = g_Bots.m_coverGridStart[cell], end = g_Bots.m_coverGridStart[cell + 1];
+                     ci < end; ++ci)
+                    scoreCandidate(ci);
             }
         }
     }
     else
     {
-        for (int ci = 0; ci < g_Bots.CoverCount(); ++ci)
+        const int n = g_Bots.CoverCount();
+        for (int ci = 0; ci < n; ++ci)
             scoreCandidate(ci);
     }
 
@@ -254,10 +355,13 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     outTier = bp->tier;
     if (outIsLow) *outIsLow = (bp->isLowOnly != 0);
 
-    g_Bots.ReleaseCoverOwnership(myRosterIdx);   // release any previously held spot
-    g_Bots.m_coverOwnerSlot[bestIdx] = (short)myRosterIdx;
-    g_Bots.m_coverOwnedSince[bestIdx] = now;
-    m_ownedCoverIdx = bestIdx;
+    if (bestIdx != m_ownedCoverIdx)
+    {
+        g_Bots.ReleaseCoverOwnership(myRosterIdx);   // release any previously held spot
+        g_Bots.m_coverOwnerSlot[bestIdx] = (short)myRosterIdx;
+        g_Bots.m_coverOwnedSince[bestIdx] = now;
+        m_ownedCoverIdx = bestIdx;
+    }
 
     if (insbot_debug.GetBool()) BotDbg("[insbots] %s COVER chose idx=%d tier=%d low=%u score=%.1f dist=%.0f\n",
         m_name, bestIdx, outTier, bp->isLowOnly, bestScore, bestDist);

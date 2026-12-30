@@ -561,7 +561,7 @@ static void Cmd_CoverDump(float radius)
         if (d.x*d.x + d.y*d.y + d.z*d.z > rSq) continue;
         Msg("[cover] idx=%d pos=(%.0f %.0f %.0f) tier=%d low=%u mask=",
             i, cp->pos.x, cp->pos.y, cp->pos.z, cp->tier, cp->isLowOnly);
-        for (int d = 0; d < COVER_SECTORS; d++) Msg("%u", cp->blockMask[d]);
+        for (int d = 0; d < COVER_SECTORS; d++) Msg("%u", CoverMaskHas(cp->blockMask, d) ? 1u : 0u);
         Msg("\n");
         shown++;
     }
@@ -594,8 +594,8 @@ static void Cmd_CoverEval()
             // shared binning so the diagnostic reports what the bots act on.
             int sec = CoverSectorFor(cp->pos, fakeThreat);
             float s = 0.0f;
-            if (cp->blockMask[sec]) s += 100.0f;
-            else if (cp->crouchMask[sec]) s += 55.0f;
+            if (CoverMaskHas(cp->blockMask, sec)) s += 100.0f;
+            else if (CoverMaskHas(cp->crouchMask, sec)) s += 55.0f;
             else s -= 60.0f;
             s -= insbot_cover_dist_weight.GetFloat()
                * sqrtf((myPos-cp->pos).LengthSqr());

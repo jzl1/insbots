@@ -237,8 +237,8 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                 if (newestTime > 0.0f)
                 {
                     const float kLeaderCoverRadSq = 60.0f * 60.0f;
-                    if (g_Bots.m_coverGridCells && g_Bots.m_coverGridStart
-                        && g_Bots.m_coverGridW > 0 && g_Bots.m_coverGridH > 0)
+                    const CoverPoint *pts = g_Bots.m_coverPoints;
+                    if (g_Bots.m_coverGridStart && g_Bots.m_coverGridW > 0 && g_Bots.m_coverGridH > 0)
                     {
                         int x0 = g_Bots.CoverGridCellX(leaderPos.x - 60.0f);
                         int x1 = g_Bots.CoverGridCellX(leaderPos.x + 60.0f);
@@ -250,27 +250,32 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                             for (int gx = x0; gx <= x1 && !inCoverByNav; gx++)
                             {
                                 int cell = rowBase + gx;
-                                for (int k = g_Bots.m_coverGridStart[cell];
-                                     k < g_Bots.m_coverGridStart[cell + 1] && !inCoverByNav; k++)
+                                for (int k = g_Bots.m_coverGridStart[cell], end = g_Bots.m_coverGridStart[cell + 1];
+                                     k < end && !inCoverByNav; k++)
                                 {
-                                    const CoverPoint *cp = g_Bots.CoverAt(g_Bots.m_coverGridCells[k]);
-                                    if (!cp) continue;
-                                    if ((cp->pos - leaderPos).LengthSqr() > kLeaderCoverRadSq) continue;
-                                    int sec = CoverSectorFor(cp->pos, threatPos);
-                                    if (cp->blockMask[sec]) inCoverByNav = true;
+                                    const CoverPoint &cp = pts[k];
+                                    float dz = cp.pos.z - leaderPos.z;
+                                    if (dz > COVER_MAX_Z_DIFF || dz < -COVER_MAX_Z_DIFF) continue;
+                                    float dx = cp.pos.x - leaderPos.x;
+                                    float dy = cp.pos.y - leaderPos.y;
+                                    if (dx * dx + dy * dy > kLeaderCoverRadSq) continue;
+                                    if (CoverPointBlocks(cp, threatPos, crouchedOrProned)) inCoverByNav = true;
                                 }
                             }
                         }
                     }
                     else
                     {
-                        for (int ci = 0; ci < g_Bots.CoverCount() && !inCoverByNav; ci++)
+                        const int n = g_Bots.CoverCount();
+                        for (int ci = 0; ci < n && !inCoverByNav; ci++)
                         {
-                            const CoverPoint *cp = g_Bots.CoverAt(ci);
-                            if (!cp) continue;
-                            if ((cp->pos - leaderPos).LengthSqr() > kLeaderCoverRadSq) continue;
-                            int sec = CoverSectorFor(cp->pos, threatPos);
-                            if (cp->blockMask[sec]) inCoverByNav = true;
+                            const CoverPoint &cp = pts[ci];
+                            float dz = cp.pos.z - leaderPos.z;
+                            if (dz > COVER_MAX_Z_DIFF || dz < -COVER_MAX_Z_DIFF) continue;
+                            float dx = cp.pos.x - leaderPos.x;
+                            float dy = cp.pos.y - leaderPos.y;
+                            if (dx * dx + dy * dy > kLeaderCoverRadSq) continue;
+                            if (CoverPointBlocks(cp, threatPos, crouchedOrProned)) inCoverByNav = true;
                         }
                     }
                 }
@@ -332,19 +337,36 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
         }
         if (!m_haveSquadCoverSpot || now >= m_nextSquadCoverPick || now < m_nextSquadCoverPick - 2.0f)
         {
-            Vector coverSpot;
-            int coverTier;
-            bool isLow = false;
-            m_nextSquadCoverPick = now + 0.75f;
-            if (ChooseCoverSpot(threat, coverSpot, coverTier, &isLow))
+            // Retain current arrived squad cover spot if it still blocks the threat
+            // and stays within tether range of the leader (prevents 0.75s jitter).
+            bool keepCurrent = false;
+            if (m_haveSquadCoverSpot && m_ownedCoverIdx >= 0)
             {
-                m_squadCoverSpot = coverSpot;
-                m_chosenCoverIsLow = isLow;
-                m_haveSquadCoverSpot = true;
+                const CoverPoint *ownedCp = g_Bots.CoverAt(m_ownedCoverIdx);
+                if (ownedCp && xyd(pos, m_squadCoverSpot) <= 44.0f
+                    && xyd(m_squadCoverSpot, leaderPos) <= 350.0f
+                    && CoverPointBlocks(*ownedCp, threat, m_chosenCoverIsLow))
+                {
+                    keepCurrent = true;
+                    m_nextSquadCoverPick = now + 1.5f;
+                }
             }
-            else
+            if (!keepCurrent)
             {
-                m_haveSquadCoverSpot = false;
+                Vector coverSpot;
+                int coverTier;
+                bool isLow = false;
+                m_nextSquadCoverPick = now + 1.0f;
+                if (ChooseCoverSpot(threat, coverSpot, coverTier, &isLow))
+                {
+                    m_squadCoverSpot = coverSpot;
+                    m_chosenCoverIsLow = isLow;
+                    m_haveSquadCoverSpot = true;
+                }
+                else
+                {
+                    m_haveSquadCoverSpot = false;
+                }
             }
         }
         if (m_haveSquadCoverSpot)
