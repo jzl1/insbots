@@ -129,12 +129,39 @@ static void Test_BodyNoCollidePredicates()
     CHECK(!BodyNoCollideBlockerCleared(false, true, false, false, 30.0f, 80.0f));
 }
 
+static void Test_CoverArrivalAndUnstuckJiggle()
+{
+    // Exact boundary and interior on same floor count as arrived
+    CHECK(CoverSpotArrived(0.0f, 0.0f, 100.0f, 40.0f, 0.0f, 100.0f));
+    CHECK(CoverSpotArrived(0.0f, 0.0f, 100.0f, 20.0f, 20.0f, 148.0f));
+    // Former 40u-44u mismatch band is now consistently NOT arrived (so retention cannot trap it)
+    CHECK(!CoverSpotArrived(0.0f, 0.0f, 100.0f, 42.0f, 0.0f, 100.0f));
+    CHECK(!CoverSpotArrived(0.0f, 0.0f, 100.0f, 44.0f, 0.0f, 100.0f));
+    // Multi-story spot directly above/below within 40u XY does NOT count as arrived
+    CHECK(!CoverSpotArrived(0.0f, 0.0f, 100.0f, 10.0f, 0.0f, 228.0f));
+    CHECK(!CoverSpotArrived(0.0f, 0.0f, 228.0f, 10.0f, 0.0f, 100.0f));
+
+    // Active mover with armed jiggle timer runs jiggle
+    CHECK(ShouldRunUnstuckJiggle(true, false, false, false, false, 10.2f, 10.9f, false, false));
+    // Intentional stop (wantsToMove == false) NEVER runs leftover jiggle
+    CHECK(!ShouldRunUnstuckJiggle(false, false, false, false, false, 10.2f, 10.9f, false, false));
+    // Expired timer, spawn grace, body recovery, ladder, door yield, doorway recovery suppress jiggle
+    CHECK(!ShouldRunUnstuckJiggle(true, false, false, false, false, 10.9f, 10.9f, false, false));
+    CHECK(!ShouldRunUnstuckJiggle(true, true, false, false, false, 10.2f, 10.9f, false, false));
+    CHECK(ShouldRunUnstuckJiggle(true, true, true, false, false, 10.2f, 10.9f, false, false));
+    CHECK(!ShouldRunUnstuckJiggle(true, false, false, true, false, 10.2f, 10.9f, false, false));
+    CHECK(!ShouldRunUnstuckJiggle(true, false, false, false, true, 10.2f, 10.9f, false, false));
+    CHECK(!ShouldRunUnstuckJiggle(true, false, false, false, false, 10.2f, 10.9f, true, false));
+    CHECK(!ShouldRunUnstuckJiggle(true, false, false, false, false, 10.2f, 10.9f, false, true));
+}
+
 int main()
 {
     Test_StuckEffectiveDist();
     Test_ChokeStalenessAndProgress();
     Test_MovingTargetAnchorDrift();
     Test_BodyNoCollidePredicates();
+    Test_CoverArrivalAndUnstuckJiggle();
 
     printf("test_stuck_recovery: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

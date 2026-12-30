@@ -346,7 +346,9 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
             if (m_haveSquadCoverSpot && m_ownedCoverIdx >= 0)
             {
                 const CoverPoint *ownedCp = g_Bots.CoverAt(m_ownedCoverIdx);
-                if (ownedCp && xyd(pos, m_squadCoverSpot) <= 44.0f
+                if (ownedCp
+                    && CoverSpotArrived(pos.x, pos.y, pos.z,
+                                        m_squadCoverSpot.x, m_squadCoverSpot.y, m_squadCoverSpot.z)
                     && xyd(m_squadCoverSpot, leaderPos) <= 350.0f
                     && CoverPointBlocks(*ownedCp, threat, m_chosenCoverIsLow))
                 {
@@ -374,8 +376,8 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
         }
         if (m_haveSquadCoverSpot)
         {
-            float coverDist = xyd(pos, m_squadCoverSpot);
-            if (coverDist > 40.0f)
+            if (!CoverSpotArrived(pos.x, pos.y, pos.z,
+                                  m_squadCoverSpot.x, m_squadCoverSpot.y, m_squadCoverSpot.z))
                 MoveToward(m_squadCoverSpot, fwd, side, buttons, view);
             else
             {

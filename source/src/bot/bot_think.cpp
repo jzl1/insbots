@@ -1934,7 +1934,9 @@ void CInsBot::ThinkAlive()
                     if (m_haveCover && insbot_cover_v2.GetBool() && m_ownedCoverIdx >= 0)
                     {
                         const CoverPoint *ownedCp = g_Bots.CoverAt(m_ownedCoverIdx);
-                        if (ownedCp && xyd(pos, m_coverSpot) <= 44.0f
+                        if (ownedCp
+                            && CoverSpotArrived(pos.x, pos.y, pos.z,
+                                                m_coverSpot.x, m_coverSpot.y, m_coverSpot.z)
                             && CoverPointBlocks(*ownedCp, threat, m_chosenCoverIsLow || ((m_lastButtons & IN_DUCK) != 0)))
                         {
                             keepCurrentCover = true;
@@ -1998,7 +2000,9 @@ void CInsBot::ThinkAlive()
                 if (m_haveCover)
                 {
                     float coverDist = xyd(pos, m_coverSpot);
-                    if (coverDist > 40.0f)
+                    bool atCover = CoverSpotArrived(pos.x, pos.y, pos.z,
+                                                    m_coverSpot.x, m_coverSpot.y, m_coverSpot.z);
+                    if (!atCover)
                     {
                         MoveToward(m_coverSpot, fwd, side, buttons, view);
                         // Sights down while in transit: allows 100% walk speed instead of
@@ -2022,8 +2026,8 @@ void CInsBot::ThinkAlive()
                     // (hurt/reloading/suppressed), while low cover cycles brief
                     // standing peeks to return fire over sandbags/crates.
                     {
-                        float duckRadius = (insbot_cover_v2.GetBool() && m_chosenCoverIsLow) ? 56.0f : 40.0f;
-                        if (coverDist < duckRadius)
+                        float duckRadius = (insbot_cover_v2.GetBool() && m_chosenCoverIsLow) ? 56.0f : kCoverArrivalXY;
+                        if (fabsf(pos.z - m_coverSpot.z) <= kCoverArrivalMaxDZ && coverDist < duckRadius)
                         {
                             if (CoverShouldDuck(m_chosenCoverIsLow, hurt, reloadActive,
                                                 suppressed, allowAim, now,
@@ -2039,7 +2043,7 @@ void CInsBot::ThinkAlive()
                     int mySlot = (int)(this - g_Bots.m_bots);
                     if (insbot_debug.GetBool() && mySlot >= 0 && mySlot < 64)
                     {
-                        if (coverDist > 40.0f)
+                        if (!atCover)
                         {
                             s_coverArrived[mySlot] = 0;
                             if (now - s_lastCoverDbg[mySlot] > 0.4f)
@@ -3110,6 +3114,7 @@ overwatch_done:
                 m_stuckSince = 0.0f;
                 m_stuckStage = 0;
                 m_haveRescueLink = false;
+                m_unstuckUntil = 0.0f;
             }
         }
         else if (wantsToMove && m_haveNavDest)
@@ -3412,18 +3417,22 @@ overwatch_done:
                 m_stuckStage = 0;
                 m_haveRescueLink = false;
             }
+            m_unstuckUntil = 0.0f;
             m_navDestChanged = false;
         }
         m_stuckCheckPos = pos;
         m_stuckCheckTime = now + 0.5f;
     }
 
+    if (!wantsToMove)
+        m_unstuckUntil = 0.0f;
+
     bool doorwayRecoveryOwnsMove = m_blocked || now < m_chokeBackoffUntil;
-    if ((!m_spawnNoCollideActive || m_spawnNoCollideExpired)
-        && !HasBodyNoCollide()
-        && !m_traversingLadder && now < m_unstuckUntil
-        && !(m_doorYieldSlot && now < m_doorYieldUntil)
-        && !doorwayRecoveryOwnsMove)
+    if (ShouldRunUnstuckJiggle(wantsToMove, m_spawnNoCollideActive,
+                               m_spawnNoCollideExpired, HasBodyNoCollide(),
+                               m_traversingLadder, now, m_unstuckUntil,
+                               (m_doorYieldSlot && now < m_doorYieldUntil),
+                               doorwayRecoveryOwnsMove))
     {
         // Generic terrain recovery keeps the route direction and nudges into
         // open side space. Doorway leaders have their own physically confirmed

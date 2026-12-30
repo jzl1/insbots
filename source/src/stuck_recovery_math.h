@@ -101,4 +101,45 @@ inline bool BodyNoCollideBlockerCleared(bool isLadder, bool spawnExpired,
         && (movedFromStart >= 24.0f || curSpeed >= 40.0f);
 }
 
+// Unified arrival and retention predicate for cover spots. Keeping retention
+// and arrival on the exact same XY/Z thresholds eliminates the 40u-44u dead
+// band where retention kept extending a spot the bot could not arrive at, and
+// prevents multi-story spots directly above/below from counting as arrived.
+static const float kCoverArrivalXY = 40.0f;
+static const float kCoverArrivalMaxDZ = 48.0f;
+
+inline bool CoverSpotArrived(float px, float py, float pz,
+                             float sx, float sy, float sz,
+                             float maxXY = kCoverArrivalXY,
+                             float maxDZ = kCoverArrivalMaxDZ)
+{
+    float dz = pz - sz;
+    if (dz < 0.0f) dz = -dz;
+    if (dz > maxDZ) return false;
+    float dx = px - sx;
+    float dy = py - sy;
+    return (dx * dx + dy * dy) <= maxXY * maxXY;
+}
+
+// Generic terrain unstuck jiggle only applies while the bot actually intends
+// to move. Any intentional stop (combat stop, open-field crouch fallback,
+// objective hold, overwatch perch, reload hold, arrived cover) suppresses and
+// cancels leftover en-route jiggle instead of finishing <= 0.9s of forced
+// jump/strafe out of position.
+inline bool ShouldRunUnstuckJiggle(bool wantsToMove, bool spawnNoCollideActive,
+                                   bool spawnNoCollideExpired,
+                                   bool hasBodyNoCollide,
+                                   bool traversingLadder,
+                                   float now, float unstuckUntil,
+                                   bool doorYieldActive,
+                                   bool doorwayRecoveryOwnsMove)
+{
+    if (!wantsToMove) return false;
+    if (spawnNoCollideActive && !spawnNoCollideExpired) return false;
+    if (hasBodyNoCollide || traversingLadder) return false;
+    if (now >= unstuckUntil) return false;
+    if (doorYieldActive || doorwayRecoveryOwnsMove) return false;
+    return true;
+}
+
 #endif // INSBOTS_STUCK_RECOVERY_MATH_H
