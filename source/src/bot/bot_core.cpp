@@ -71,6 +71,11 @@ void CInsBot::ResetDefaults()
     m_lastExposedPos = Vector(0, 0, 0);
     m_coverPeekUntil = 0.0f;
     m_coverNextPeek = 0.0f;
+    for (int ci = 0; ci < COVER_AVOID_SLOTS; ++ci)
+    {
+        m_avoidCoverIdx[ci] = -1;
+        m_avoidCoverUntil[ci] = 0.0f;
+    }
     m_steerBaseTime = -1000.0f;
     m_vehicleBaseTime = -1000.0f;
     m_crowdGraceCacheCursor = -1;

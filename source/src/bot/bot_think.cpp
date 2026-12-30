@@ -329,6 +329,11 @@ void CInsBot::ThinkDeadReset(float now)
     m_chosenCoverTier = 0; m_chosenCoverIsLow = false;
     m_nextExposedCheck = 0.0f; m_lastExposed = true; m_lastExposedPos = Vector(0, 0, 0);
     m_coverPeekUntil = 0.0f; m_coverNextPeek = 0.0f;
+    for (int ci = 0; ci < COVER_AVOID_SLOTS; ++ci)
+    {
+        m_avoidCoverIdx[ci] = -1;
+        m_avoidCoverUntil[ci] = 0.0f;
+    }
     g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
     m_recoilRise = 0; m_burstShots = 0; m_wp = 0; m_wpToggledMode = false; m_wpName[0] = 0;
     m_primaryWeaponName[0] = 0;
@@ -1927,6 +1932,7 @@ void CInsBot::ThinkAlive()
                         // running through its centre and turning back toward it.
                         fwd = 0.0f;
                         side = 0.0f;
+                        OnArrivedAtCover(pos);
                         // Arrived at cover: shoulder weapon for full ADS accuracy
                         if (insbot_ironsights.GetBool() && allowAim && (dist > 300.0f) && !IsHoldingM203())
                             m_wantAds = true;

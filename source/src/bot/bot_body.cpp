@@ -940,13 +940,16 @@ void CInsBot::AbandonStuckObjective(const Vector &pos, float now)
     m_objRepick = now;
     m_holdUntil = 0;
     m_haveHoldSpot = false;
+    bool hadCover = (m_haveCover || m_haveSquadCoverSpot || m_ownedCoverIdx >= 0);
+    if (hadCover)
+        AbandonCoverSpot(now, true, 10.0f);
     m_bodyNoCollideAbandoned = true;
     m_bodyNoCollideRebasePending = m_bodyNoCollideAttempted;
     if (!m_bodyNoCollideAttempted) m_haveRescueLink = false;
     const char *goalLabel = (abandonedGoal >= 0) ? "objective"
                           : (abandonedGoal == PICK_ADVANCE ? "ADVANCE" : "none");
-    BotDbg("[insbots] %s stuck recovery abandoned goal %s (goal=%d) at (%.0f %.0f %.0f); teleport obligation retained\n",
-           m_name, goalLabel, abandonedGoal, pos.x, pos.y, pos.z);
+    BotDbg("[insbots] %s stuck recovery abandoned goal %s (goal=%d%s) at (%.0f %.0f %.0f); teleport obligation retained\n",
+           m_name, goalLabel, abandonedGoal, hadCover ? ", cover" : "", pos.x, pos.y, pos.z);
 }
 
 bool CInsBot::UpdateBodyNoCollide(const Vector &pos, float now)

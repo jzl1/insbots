@@ -22,6 +22,7 @@
 #include "nav.h"
 #include "objective.h"
 #include "profile.h"
+#include "dm_compat.h"
 #include "bot_internal.h"
 
 // ---- externs this TU needs (same pattern as bot.cpp / objective.cpp) -------
@@ -182,9 +183,10 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     const int myRosterIdx = (int)(this - g_Bots.m_bots);
     const int myOwnedIdx = m_ownedCoverIdx;
 
-    // Collect active cover spots held by other alive bots once per query so we
-    // can spread bots apart along walls instead of clustering on adjacent samples.
-    Vector occPos[64];
+    // Collect active cover spots held by other alive bots AND live positions of
+    // nearby teammates (including human players and non-cover bots) once per
+    // query so bots spread apart instead of picking an already-occupied spot.
+    Vector occPos[128];
     int occCount = 0;
     const float maxOccRSq = (effR + 64.0f) * (effR + 64.0f);
     for (int s = 0; s < 64; ++s)
@@ -199,6 +201,54 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
         float odx = ocp->pos.x - pos.x, ody = ocp->pos.y - pos.y;
         if (odx * odx + ody * ody <= maxOccRSq)
             occPos[occCount++] = ocp->pos;
+    }
+    const int coverOccCount = occCount;
+    if (myTeam >= 1 && myTeam <= 2 && !DMCompat_IsFFA())
+    {
+        auto addLiveTeammate = [&](const Vector &tp)
+        {
+            if (occCount >= 128) return;
+            float odz = tp.z - pos.z;
+            if (odz > COVER_MAX_Z_DIFF + 64.0f || odz < -(COVER_MAX_Z_DIFF + 64.0f)) return;
+            float odx = tp.x - pos.x, ody = tp.y - pos.y;
+            if (odx * odx + ody * ody > maxOccRSq) return;
+            // Avoid double-penalizing a bot already standing on its owned cover spot.
+            for (int k = 0; k < coverOccCount; ++k)
+            {
+                float ddz = tp.z - occPos[k].z;
+                if (ddz > 64.0f || ddz < -64.0f) continue;
+                float ddx = tp.x - occPos[k].x, ddy = tp.y - occPos[k].y;
+                if (ddx * ddx + ddy * ddy <= 24.0f * 24.0f) return;
+            }
+            occPos[occCount++] = tp;
+        };
+
+        if (g_FramePlayerTick == gpGlobals->tickcount && g_FramePlayerMax > 0)
+        {
+            for (int i = 1; i <= g_FramePlayerMax && i < 66; ++i)
+            {
+                const FramePlayerSnap &fp = g_FramePlayers[i];
+                if (!fp.valid || !fp.alive || fp.edict == m_edict) continue;
+                if (fp.team != myTeam) continue;
+                addLiveTeammate(fp.origin);
+            }
+        }
+        else if (engine && playerinfomanager && gpGlobals)
+        {
+            int maxC = gpGlobals->maxClients;
+            if (maxC > 65) maxC = 65;
+            for (int i = 1; i <= maxC; ++i)
+            {
+                edict_t *pe = engine->PEntityOfEntIndex(i);
+                if (!pe || pe == m_edict || pe->IsFree()) continue;
+                IPlayerInfo *ppi = playerinfomanager->GetPlayerInfo(pe);
+                if (!ppi || !ppi->IsConnected() || !ppi->IsPlayer()
+                    || ppi->IsObserver() || ppi->IsDead())
+                    continue;
+                if (ppi->GetTeamIndex() != myTeam) continue;
+                addLiveTeammate(ppi->GetAbsOrigin());
+            }
+        }
     }
 
     // O(1) nav component check rejects disconnected islands/rooftops immediately.
@@ -245,6 +295,9 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
             int cComp = g_NavMesh.ComponentForArea(cp.areaIdx);
             if (cComp >= 0 && cComp != myComp) return;
         }
+
+        if (CoverAvoidActive(m_avoidCoverIdx, m_avoidCoverUntil, COVER_AVOID_SLOTS, ci, now))
+            return;
 
         int ownerSlot = g_Bots.CoverOwnerSlot(ci);
         if (ownerSlot >= 0 && ownerSlot != myRosterIdx)
@@ -366,4 +419,43 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
     if (insbot_debug.GetBool()) BotDbg("[insbots] %s COVER chose idx=%d tier=%d low=%u score=%.1f dist=%.0f\n",
         m_name, bestIdx, outTier, bp->isLowOnly, bestScore, bestDist);
     return true;
+}
+
+void CInsBot::AbandonCoverSpot(float now, bool blacklist, float cooldown)
+{
+    if (blacklist && m_ownedCoverIdx >= 0 && cooldown > 0.0f)
+    {
+        CoverAvoidAdd(m_avoidCoverIdx, m_avoidCoverUntil, COVER_AVOID_SLOTS,
+                      m_ownedCoverIdx, now + cooldown, now);
+    }
+    if (m_ownedCoverIdx >= 0)
+        g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
+    m_haveCover = false;
+    m_haveSquadCoverSpot = false;
+    m_chosenCoverTier = 0;
+    m_chosenCoverIsLow = false;
+    m_coverPeekUntil = 0.0f;
+    m_coverNextPeek = 0.0f;
+    m_coverUntil = 0.0f;
+    m_nextSquadCoverPick = 0.0f;
+}
+
+void CInsBot::OnArrivedAtCover(const Vector &pos)
+{
+    // Clear any leftover en-route unstuck wiggle so arrival is not immediately
+    // overridden by a forced jump/strafe away from cover.
+    m_unstuckUntil = 0.0f;
+
+    // If a stale generic (non-doorway, non-ladder) body-recovery session was
+    // armed before the bot switched into cover, cancel it once we are safely
+    // standing clear of other hulls so a delayed teleport does not yank us out.
+    if ((m_bodyNoCollideActive || m_bodyNoCollideEscalating)
+        && !m_bodyNoCollideDoorway && !m_bodyNoCollideLadder
+        && !SpawnHullOverlapsPlayer(pos))
+    {
+        ResetBodyNoCollideRecovery();
+        m_stuckSince = 0.0f;
+        m_stuckStage = 0;
+        m_haveRescueLink = false;
+    }
 }

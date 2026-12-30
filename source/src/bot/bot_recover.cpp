@@ -278,6 +278,8 @@ void CInsBot::OnRelocated(const char *reason)
     m_stuckSince = 0.0f;
     m_stuckStage = 0;
     m_unstuckUntil = 0.0f;
+    if (m_haveCover || m_haveSquadCoverSpot || m_ownedCoverIdx >= 0)
+        AbandonCoverSpot(Now(), true, 6.0f);
     ResetLadderTraversal(true);
     CompleteBodyNoCollideTeleport(reason);
 }

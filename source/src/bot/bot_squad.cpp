@@ -377,6 +377,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
             else
             {
                 fwd = 0.0f; side = 0.0f;
+                OnArrivedAtCover(pos);
                 if (!m_aimingAtEnemy)
                 {
                     float gy = m_squadFormationYaw + (m_squadSlot == 0 ? -70.0f : (m_squadSlot == 1 ? 70.0f : 180.0f));

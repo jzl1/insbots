@@ -233,6 +233,41 @@ inline bool CoverShouldDuck(bool isLowCover, bool hurt, bool reloading,
     return true;
 }
 
+// Per-bot temporary cover-spot blacklist (prevents stuck/teleported bots from
+// immediately re-picking the same unreachable cover point).
+#define COVER_AVOID_SLOTS 4
+
+inline void CoverAvoidAdd(int *slots, float *until, int count,
+                          int coverIdx, float expireAt, float now)
+{
+    if (!slots || !until || count <= 0 || coverIdx < 0) return;
+    int pick = -1;
+    for (int i = 0; i < count; ++i)
+    {
+        if (slots[i] == coverIdx) { pick = i; break; }
+        if ((slots[i] < 0 || until[i] <= now) && pick < 0)
+            pick = i;
+    }
+    if (pick < 0)
+    {
+        pick = 0;
+        for (int i = 1; i < count; ++i)
+            if (until[i] < until[pick]) pick = i;
+    }
+    slots[pick] = coverIdx;
+    until[pick] = expireAt;
+}
+
+inline bool CoverAvoidActive(const int *slots, const float *until, int count,
+                             int coverIdx, float now)
+{
+    if (!slots || !until || count <= 0 || coverIdx < 0) return false;
+    for (int i = 0; i < count; ++i)
+        if (slots[i] == coverIdx && now < until[i])
+            return true;
+    return false;
+}
+
 // ============================================================================
 // Doorway Runway & Sprint State
 // ============================================================================
@@ -675,6 +710,8 @@ private:
     Vector m_lastExposedPos;
     float  m_coverPeekUntil;   // low-cover standing peek end time
     float  m_coverNextPeek;    // earliest time to start next low-cover peek
+    int    m_avoidCoverIdx[COVER_AVOID_SLOTS];   // recently failed/stuck cover spots
+    float  m_avoidCoverUntil[COVER_AVOID_SLOTS]; // expiry times for m_avoidCoverIdx
 
     // weapons
     const void *m_wp;          // cached WeaponProfile* for the held weapon
@@ -907,6 +944,8 @@ bool   m_chosenCoverIsLow;  // true if accepted cover is low-only (crate/sandbag
     bool  IsPositionExposed(const Vector &myPos, const Vector &threatPos) const;
 float EvaluateCover(const CoverPoint &cp, const Vector &threatPos) const;
 bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow = 0, float maxDistOverride = 0.0f);
+    void  AbandonCoverSpot(float now, bool blacklist = true, float cooldown = 10.0f);
+    void  OnArrivedAtCover(const Vector &pos);
     void  ApplyCrowdSteering(float moveYaw, float viewYaw, float &fwd, float &side,
                              int &buttons); // shared nav/combat spacing + choke queue
     void  ApplyCrowdSteeringClassic(float moveYaw, float viewYaw, float &fwd,

@@ -220,6 +220,54 @@ static void Test_PeekAndPosture()
           "low cover stays ducked when target is out of aim range");
 }
 
+static void Test_CoverAvoidRing()
+{
+    int slots[COVER_AVOID_SLOTS];
+    float until[COVER_AVOID_SLOTS];
+    for (int i = 0; i < COVER_AVOID_SLOTS; ++i) { slots[i] = -1; until[i] = 0.0f; }
+
+    CoverAvoidAdd(slots, until, COVER_AVOID_SLOTS, -1, 20.0f, 10.0f);
+    Check(!CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, -1, 10.0f),
+          "negative coverIdx is ignored by avoid ring");
+
+    CoverAvoidAdd(slots, until, COVER_AVOID_SLOTS, 42, 20.0f, 10.0f);
+    Check(CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 42, 10.0f),
+          "added coverIdx is active before expiry");
+    Check(CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 42, 19.9f),
+          "added coverIdx stays active until expiry");
+    Check(!CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 42, 20.0f),
+          "added coverIdx expires at deadline");
+
+    // Duplicate add refreshes in-place instead of consuming a second slot
+    CoverAvoidAdd(slots, until, COVER_AVOID_SLOTS, 42, 25.0f, 10.0f);
+    CoverAvoidAdd(slots, until, COVER_AVOID_SLOTS, 10, 15.0f, 10.0f);
+    CoverAvoidAdd(slots, until, COVER_AVOID_SLOTS, 11, 18.0f, 10.0f);
+    CoverAvoidAdd(slots, until, COVER_AVOID_SLOTS, 12, 22.0f, 10.0f);
+    Check(CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 42, 12.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 10, 12.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 11, 12.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 12, 12.0f),
+          "all 4 distinct coverIdx entries active when full");
+
+    // Adding a 5th active entry evicts the earliest-expiring one (10 @ 15.0s)
+    CoverAvoidAdd(slots, until, COVER_AVOID_SLOTS, 99, 30.0f, 12.0f);
+    Check(!CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 10, 12.0f),
+          "full avoid ring evicts earliest-expiring entry");
+    Check(CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 99, 12.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 42, 12.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 11, 12.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 12, 12.0f),
+          "remaining 3 entries plus new entry stay active after eviction");
+
+    // Once entry 11 expires at 18.0s, adding another reuses expired slot (not 12 @ 22.0s)
+    CoverAvoidAdd(slots, until, COVER_AVOID_SLOTS, 100, 35.0f, 19.0f);
+    Check(CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 100, 19.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 12, 19.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 42, 19.0f)
+          && CoverAvoidActive(slots, until, COVER_AVOID_SLOTS, 99, 19.0f),
+          "expired slot reused before evicting live entries");
+}
+
 int main()
 {
     printf("cover math unit tests (COVER_SECTORS=%d)\n", COVER_SECTORS);
@@ -230,6 +278,7 @@ int main()
     Test_MaskGeometry();
     Test_BlocksPredicate();
     Test_PeekAndPosture();
+    Test_CoverAvoidRing();
     printf("\npassed: %d  failed: %d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
