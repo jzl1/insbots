@@ -2528,11 +2528,14 @@ void CTurret::Acquire( float now )
         }
     }
 
-    // Keep the current target while it stays valid and recent. Memory is
-    // ~2 s (design section 6.2), after which we resume scanning.
+    const float engageRange = TurretValue( this, "turret_engage_range",
+                                           insbot_turret_engage_range.GetFloat() );
+
+    // Keep the current target while it stays valid, in configured range, and
+    // recent. Memory is ~2 s (design section 6.2), after which we resume scanning.
     if (m_target)
     {
-        if (TurretIsValidEnemy( this, m_target ) &&
+        if (engageRange > 0.0f && TurretIsValidEnemy( this, m_target ) &&
             (now - m_targetLastSeen) < 2.0f )
         {
             edict_t *te = engine->PEntityOfEntIndex( m_target );
@@ -2541,6 +2544,12 @@ void CTurret::Acquire( float now )
                 Vector pts[3];
                 if (TurretTargetPoints( te, pts ) > 1) m_targetLastPos = pts[1];
 
+                // Drop immediately when the target leaves turret_engage_range
+                // so the turret stops aiming at out-of-range players and can
+                // acquire closer enemies.
+                Vector dHeld = m_targetLastPos - from;
+                if (dHeld.Length() <= engageRange)
+                {
                 // Reachability of the HELD target. VerifyLOS() keeps this
                 // target alive through a clear straight line to it, which is
                 // exactly the case that never expires: the gun cannot point
@@ -2550,7 +2559,6 @@ void CTurret::Acquire( float now )
                 // The demand MUST be measured in the same frame Aim() solves in,
                 // or the gate and the solver disagree about what the target
                 // requires. See Aim() for why that frame is the hull's own.
-                Vector dHeld = m_targetLastPos - from;
                 float hlx, hly, hlz, heldDemandYaw, heldDemand;
                 InsTurretWorldDirToHullLocal( dHeld.x, dHeld.y, dHeld.z,
                                               hullPitch, hullYaw, hullRoll,
@@ -2579,10 +2587,11 @@ void CTurret::Acquire( float now )
                     m_state = TURRET_ENGAGING;
                     return;
                 }
+                }
 
-                // Grace expired (or the release is disabled): fall through to
-                // the cleanup below, which clears m_target and re-seeds the
-                // idle sweep from the gun's live bearing.
+                // Grace expired (or out of range / release disabled): fall
+                // through to the cleanup below, which clears m_target and
+                // re-seeds the idle sweep from the gun's live bearing.
             }
         }
         m_target = 0;
@@ -2594,12 +2603,14 @@ void CTurret::Acquire( float now )
         m_scanBearing = m_curYaw;
     }
 
+    if (engageRange <= 0.0f) return;
+
     float  bestDist = 1.0e12f;      // SCORE: dist^2, with the 0.64 stickiness
     float  bestRange = 0.0f;        // the winner's true distance, for the log
     float  bestBearing = 0.0f;      // the winner's WORLD bearing, for the log
     float  bestWantYaw = 0.0f;      // the LOCAL yaw the gun needs, for the log
     int    best = 0;
-    const float spotRange = insbot_vis_range.GetFloat();
+    const float spotRange = engageRange;
 
     // THE SEARCH IS OMNIDIRECTIONAL. The turret's own `turret_acquire_fov`
     // defaults to 360, so by default there is no directional gate at all and
@@ -2753,13 +2764,30 @@ bool CTurret::VerifyLOS()
         return false;
     }
     Vector from = TurretRayOrigin( this );
+    float engageRange = TurretValue( this, "turret_engage_range",
+                                     insbot_turret_engage_range.GetFloat() );
+    edict_t *e = engine->PEntityOfEntIndex( m_target );
+    if (e && !e->IsFree())
+    {
+        Vector pts[3];
+        if (TurretTargetPoints( e, pts ) > 1)
+        {
+            if (engageRange <= 0.0f || (pts[1] - from).Length() > engageRange)
+            {
+                m_target = 0;
+                m_unreachableSince = 0.0f;
+                m_state = TURRET_IDLE;
+                m_scanBearing = m_curYaw;
+                return false;
+            }
+        }
+    }
     if (!TurretIsVisible( this, m_target, from ))
     {
         // Keep aiming at the last known position for the memory window; the
         // fire gate is separately blocked because VerifyLOS returned false.
         return false;
     }
-    edict_t *e = engine->PEntityOfEntIndex( m_target );
     if (e && !e->IsFree())
     {
         Vector pts[3];

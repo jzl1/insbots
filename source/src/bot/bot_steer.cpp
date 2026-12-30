@@ -3472,7 +3472,7 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
                     }
                 }
             }
-            if (!ladderMove && m_enemyIndex)
+            if (!ladderMove && m_aimingAtEnemy)
             {
                 float rel = mvYaw * (3.14159265f / 180.0f) - view.y * (3.14159265f / 180.0f);
                 fwd  = cosf(rel) * navSpeed;
@@ -3580,7 +3580,7 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
             {
                 float mvYaw = atan2f(dest.y - pos.y, dest.x - pos.x) * (180.0f / 3.14159265f);
                 moveYaw = mvYaw;
-                if (m_enemyIndex)
+                if (m_aimingAtEnemy)
                 {
                     float rel = mvYaw * (3.14159265f / 180.0f) - view.y * (3.14159265f / 180.0f);
                     fwd  = cosf(rel) * insbot_move_speed.GetFloat() * 0.6f;
@@ -3652,7 +3652,7 @@ void CInsBot::MoveToward(const Vector &dest, float &fwd, float &side, int &butto
         else
             ApplyCrowdSteering(moveYaw, view.y, fwd, side, buttons);
     }
-    if (m_crowdTransitGraceActive && !m_enemyIndex
+    if (m_crowdTransitGraceActive && !m_aimingAtEnemy
         && (fabsf(fwd) > 10.0f || fabsf(side) > 10.0f))
     {
         float oldViewY = view.y;

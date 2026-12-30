@@ -126,7 +126,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
         else
         {
             fwd = 0.0f; side = 0.0f;
-            if (!m_enemyIndex)
+            if (!m_aimingAtEnemy)
             {
                 view.y = fmodf(guardYaw + 360.0f, 360.0f);
                 view.x = 0.0f;
@@ -355,7 +355,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
             else
             {
                 fwd = 0.0f; side = 0.0f;
-                if (!m_enemyIndex)
+                if (!m_aimingAtEnemy)
                 {
                     float gy = m_squadFormationYaw + (m_squadSlot == 0 ? -70.0f : (m_squadSlot == 1 ? 70.0f : 180.0f));
                     view.y = fmodf(gy + 360.0f, 360.0f);
@@ -430,7 +430,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
         else
         {
             fwd = 0.0f; side = 0.0f;
-            if (!m_enemyIndex)
+            if (!m_aimingAtEnemy)
             {
                 view.y = m_squadScanYaw;
                 view.x = 0.0f;
@@ -485,7 +485,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
         {
             // Arrived at defensive slot: latch into sector hold
             fwd = 0.0f; side = 0.0f;
-            if (!m_enemyIndex)
+            if (!m_aimingAtEnemy)
             {
                 view.y = fmodf(slotAng + 360.0f, 360.0f);
                 view.x = 0.0f;
@@ -669,7 +669,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                     m_suppressFire = !m_onSidearm;
                 }
             }
-            else if (!m_enemyIndex)
+            else if (!m_aimingAtEnemy)
             {
                 view.y = leaderYaw;
                 view.x = leaderAngles.x;
@@ -712,26 +712,26 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
                 else
                 {
                     fwd = 0.0f; side = 0.0f;
-                    if (!m_enemyIndex) { view.y = guardYaw; view.x = 0.0f; m_curAngles = view; }
+                    if (!m_aimingAtEnemy) { view.y = guardYaw; view.x = 0.0f; m_curAngles = view; }
                 }
             }
             else
             {
                 fwd = 0.0f; side = 0.0f;
-                if (!m_enemyIndex) { view.y = guardYaw; view.x = 0.0f; m_curAngles = view; }
+                if (!m_aimingAtEnemy) { view.y = guardYaw; view.x = 0.0f; m_curAngles = view; }
             }
         }
         else
         {
             fwd = 0.0f; side = 0.0f;
-            if (!m_enemyIndex) { view.y = guardYaw; view.x = 0.0f; m_curAngles = view; }
+            if (!m_aimingAtEnemy) { view.y = guardYaw; view.x = 0.0f; m_curAngles = view; }
         }
     }
     else if (distToSlot > 36.0f)
     {
         MoveToward(targetSlot, fwd, side, buttons, view);
 
-        if (!m_enemyIndex && !m_traversingLadder && m_ladderPhase == LADDER_PHASE_NONE
+        if (!m_aimingAtEnemy && !m_traversingLadder && m_ladderPhase == LADDER_PHASE_NONE
             && !DoorAhead(view.y) && distToSlot < 350.0f)
         {
             float mvDx = targetSlot.x - pos.x, mvDy = targetSlot.y - pos.y;
@@ -758,7 +758,7 @@ void CInsBot::UpdateSquadFollow(float now, float &fwd, float &side, int &buttons
     else
     {
         fwd = 0.0f; side = 0.0f;
-        if (!m_enemyIndex)
+        if (!m_aimingAtEnemy)
         {
             view.y = guardYaw;
             view.x = 0.0f;

@@ -387,6 +387,7 @@ private:
     float  m_nextVehicleScan;     // 10 Hz vehicle threat scan
     float  m_fireStateEnd;     // burst/pause timer
     bool   m_firing;
+    bool   m_aimingAtEnemy;    // true this frame only when combat actively aims at target
     bool   m_ironsights;
     float  m_ironsightTime;
     bool   m_wantAds;          // ADS intent; the engine raises ironsights on a button-18 RELEASED edge

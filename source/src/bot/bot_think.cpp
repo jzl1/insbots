@@ -32,6 +32,7 @@
 #include "linux_offsets.h"
 #include "turret.h"
 #include "vehicle_target_math.h"
+#include "fire_control_math.h"
 #include "sniper_overwatch.h"
 #include "dm_compat.h"
 
@@ -46,6 +47,7 @@ extern bool                  g_HoldQuotaJoins;
 extern bool                  g_RoundFrozen;
 extern int                   s_offset_m_CollisionGroup;
 extern int                   s_offset_m_hMyWeapons;
+extern int                   g_NumSmokeGrenades;
 
 
 // settings (CfgVars defined in insbots.cpp) - same getter surface as ConVar
@@ -290,6 +292,7 @@ void CInsBot::ThinkDeadReset(float now)
     m_classSetupSent = false;
     m_nextReinforcePulse = 0.0f;
     m_enemyIndex = 0;
+    m_aimingAtEnemy = false;
     m_hasEnemyLastAimPos = false;
     m_vehicleEnemyIndex = 0;
     m_vehicleLastSeen = 0.0f;
@@ -566,6 +569,7 @@ void CInsBot::ThinkAlive()
     // engaging, switches to a launcher or loses its enemy from holding a stale
     // request, which would latch the sights up and re-pulse forever.
     m_wantAds = false;
+    m_aimingAtEnemy = false;
 
     if (m_info->IsDead())
     {
@@ -965,16 +969,35 @@ void CInsBot::ThinkAlive()
         edict_t *ve = engine->PEntityOfEntIndex(m_vehicleEnemyIndex);
         if (ve && !ve->IsFree())
         {
+            const WeaponProfile *vehHeld = (const WeaponProfile *)m_wp;
+            if (!vehHeld) vehHeld = &s_wpDefault;
+            CombatProfile *vehCombat = CombatForWeapon(vehHeld);
+            float vehMaxRange = CombatValue(vehCombat->engageRange, insbot_vis_range);
+
             Vector vehOrigin = g_Turrets.VehicleOrigin(m_vehicleEnemyIndex);
             Vector vehAim = vehOrigin;
             vehAim.z += INS_VEHICLE_AIM_HEIGHT;
 
+            Vector eye = EyePos();
+            Vector vLiveD = vehAim - eye;
+            float vLiveDistSq = vLiveD.x * vLiveD.x + vLiveD.y * vLiveD.y + vLiveD.z * vLiveD.z;
+
+            if (!InsVehicleInRange(vLiveDistSq, vehMaxRange))
+            {
+                m_vehicleEnemyIndex = 0;
+                m_vehicleLastSeen = 0.0f;
+            }
+            else
+            {
             livePos = vehOrigin;
             liveTarget = vehAim;
             ee = ve;
             engaging = true;
+            m_aimingAtEnemy = true;
 
             bool vehLos = FindShootableVehiclePoint(ve, false, liveTarget);
+            if (vehLos && g_NumSmokeGrenades > 0 && LineGoesThroughSmoke(eye, liveTarget))
+                vehLos = false;
             if (vehLos)
             {
                 m_vehicleLastSeen = now;
@@ -987,7 +1010,6 @@ void CInsBot::ThinkAlive()
                                       : (m_vehicleLastPos
                                          + Vector(0, 0, INS_VEHICLE_AIM_HEIGHT));
 
-            Vector eye = EyePos();
             Vector dv = vehTarget - eye;
             float vhyp = sqrtf(dv.x * dv.x + dv.y * dv.y);
             float vdist = sqrtf(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z);
@@ -1015,14 +1037,15 @@ void CInsBot::ThinkAlive()
                            && vdp < 18.0f && vdp > -18.0f);
             bool vReactionDone =
                 (now - m_vehicleSeenTime) >= insbot_reaction.GetFloat();
-            bool vTeamClear = !IsTeammateInLineOfFire(EyePos(), vehTarget);
+            bool vTeamClear = !IsTeammateInLineOfFire(eye, vehTarget);
 
             // Explosives are delivered by the existing direct-launch path in
             // RunMove (bot_squad.cpp:965-981), which owns the launcher cooldowns
             // and the ammo accounting. Ordinary weapons go through the normal
             // IN_ATTACK pipeline. Either way, only fire with a confirmed hull
             // trace and a clear line for teammates.
-            bool vCanFire = vehLos && vAimed && vReactionDone && vTeamClear
+            bool vCanFire = vehLos && InsVehicleInRange(vdist * vdist, vehMaxRange)
+                            && vAimed && vReactionDone && vTeamClear
                             && m_reloadUntil <= now;
 
             // Launchers go through RunMove's direct-launch path, which strips
@@ -1065,6 +1088,7 @@ void CInsBot::ThinkAlive()
             m_pendingButtons = buttons; m_pendingView = view; m_hasPending = true;
             RunMove(0.0f, 0.0f, buttons, view);
             return;
+            }
         }
         else
         {
@@ -1074,8 +1098,60 @@ void CInsBot::ThinkAlive()
 
     if (m_enemyIndex || suppressCombat)
     {
+        const WeaponProfile *heldProfile = (const WeaponProfile *)m_wp;
+        if (!heldProfile) heldProfile = &s_wpDefault;
+        CombatProfile *combat = CombatForWeapon(heldProfile);
+        float combatDetectRange = CombatValue(combat->detectRange, insbot_vis_range);
+
         ee = m_enemyIndex ? engine->PEntityOfEntIndex(m_enemyIndex) : 0;
         pi = ee ? playerinfomanager->GetPlayerInfo(ee) : 0;
+
+        Vector eye = EyePos();
+        if (!suppressCombat)
+        {
+            if (!pi)
+            {
+                m_enemyIndex = 0;
+                m_hasEnemyLastAimPos = false;
+                m_firing = false;
+                m_crouchFireUntil = 0.0f;
+                m_wantAds = false;
+                m_ironsights = false;
+            }
+            else
+            {
+                livePos = pi->GetAbsOrigin();
+                liveTarget = livePos; liveTarget.z += 45.0f;
+                Vector dLive = liveTarget - eye;
+                float liveDistSq = dLive.x * dLive.x + dLive.y * dLive.y + dLive.z * dLive.z;
+                if (!InsTargetInDetectRange(liveDistSq, combatDetectRange))
+                {
+                    // Enemy moved beyond configured detect_range / vis_range:
+                    // drop target immediately instead of refreshing m_enemyLastSeen.
+                    m_enemyIndex = 0;
+                    m_hasEnemyLastAimPos = false;
+                    m_firing = false;
+                    m_crouchFireUntil = 0.0f;
+                    m_wantAds = false;
+                    m_ironsights = false;
+                    ee = 0;
+                    pi = 0;
+                }
+            }
+        }
+    }
+
+    if (m_enemyIndex || suppressCombat)
+    {
+        const WeaponProfile *heldProfile = (const WeaponProfile *)m_wp;
+        if (!heldProfile) heldProfile = &s_wpDefault;
+        CombatProfile *combat = CombatForWeapon(heldProfile);
+        float combatAimError = CombatValue(combat->aimError, insbot_aim_error);
+        float combatAimSpeed = CombatValue(combat->aimSpeed, insbot_aim_speed);
+        float combatReaction = CombatValue(combat->reaction, insbot_reaction);
+        float combatEngageRange = CombatValue(combat->engageRange, insbot_vis_range);
+        float combatStopDist = CombatValue(combat->stopDist, insbot_stop_dist);
+
         engaging = true;
 
         if (suppressCombat)
@@ -1089,17 +1165,13 @@ void CInsBot::ThinkAlive()
             m_enemySeenTime = (m_enemySeenTime == 0.0f) ? now : m_enemySeenTime;
         }
 
-        if (!suppressCombat)
-        {
-            livePos = pi->GetAbsOrigin();
-            liveTarget = livePos; liveTarget.z += 45.0f;
-        }
-
         // *** ghost fix: line of sight is re-checked THIS FRAME, every frame ***
         bool losNow = false;
         if (ee)
         {
             losNow = FindShootableTargetPoint(ee, livePos, false, liveTarget);
+            if (losNow && g_NumSmokeGrenades > 0 && LineGoesThroughSmoke(EyePos(), liveTarget))
+                losNow = false;
             if (losNow)
             {
                 m_enemyLastSeen = now;
@@ -1129,15 +1201,6 @@ void CInsBot::ThinkAlive()
             target = g_Bots.m_leaderWaypoint[m_squadLeaderIndex];
         }
 
-        const WeaponProfile *heldProfile = (const WeaponProfile *)m_wp;
-        if (!heldProfile) heldProfile = &s_wpDefault;
-        CombatProfile *combat = CombatForWeapon(heldProfile);
-        float combatAimError = CombatValue(combat->aimError, insbot_aim_error);
-        float combatAimSpeed = CombatValue(combat->aimSpeed, insbot_aim_speed);
-        float combatReaction = CombatValue(combat->reaction, insbot_reaction);
-        float combatEngageRange = CombatValue(combat->engageRange, insbot_vis_range);
-        float combatStopDist = CombatValue(combat->stopDist, insbot_stop_dist);
-
         // Once a burst has committed to crouching, use the predicted crouched
         // firing origin for sustain checks. If the target is still shootable
         // upright, cancel only the crouch and preserve the engagement.
@@ -1163,39 +1226,60 @@ void CInsBot::ThinkAlive()
             }
         }
 
-        // aim error refresh
-        if (now >= m_nextAimErrTime)
-        {
-            m_nextAimErrTime = now + frand(0.4f, 0.9f);
-            float err = combatAimError;
-            m_aimErrX = frand(-err, err) * 0.5f;
-            m_aimErrY = frand(-err, err);
-        }
-
         Vector eye = EyePos();
         Vector d = target - eye;
         float hyp = sqrtf(d.x * d.x + d.y * d.y);
         float dist = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
-        float wantYaw   = atan2f(d.y, d.x) * (180.0f / 3.14159265f) + m_aimErrY;
-        float wantPitch = -atan2f(d.z, hyp) * (180.0f / 3.14159265f) + m_aimErrX;
+        bool inWeaponRange = InsTargetInEngageRange(dist, combatEngageRange);
+        bool allowAim = InsShouldAimAtTarget(suppressCombat, dist, combatEngageRange);
 
-        // rotate toward target at limited speed
-        float maxStep = combatAimSpeed * gpGlobals->interval_per_tick;
-        // Constant-time wrapping avoids a permanent main-thread spin if a bad
-        // engine angle ever reaches this path as +/-infinity.
-        float dy = fmodf(wantYaw - m_curAngles.y, 360.0f);
-        if (dy != dy) dy = 0.0f; // NaN/invalid input: do not propagate it
-        if (dy > 180.0f) dy -= 360.0f;
-        if (dy < -180.0f) dy += 360.0f;
-        if (dy > maxStep) dy = maxStep; else if (dy < -maxStep) dy = -maxStep;
-        view.y = m_curAngles.y + dy;
-        float dp = wantPitch - m_curAngles.x;
-        if (dp > maxStep) dp = maxStep; else if (dp < -maxStep) dp = -maxStep;
-        view.x = m_curAngles.x + dp;
+        float wantYaw = view.y;
+        float wantPitch = view.x;
+        float dy = 0.0f;
+        float dp = 0.0f;
+        bool aimed = false;
+        if (allowAim)
+        {
+            m_aimingAtEnemy = true;
+            // aim error refresh
+            if (now >= m_nextAimErrTime)
+            {
+                m_nextAimErrTime = now + frand(0.4f, 0.9f);
+                float err = combatAimError;
+                m_aimErrX = frand(-err, err) * 0.5f;
+                m_aimErrY = frand(-err, err);
+            }
 
-        bool aimed = (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f);
+            wantYaw   = atan2f(d.y, d.x) * (180.0f / 3.14159265f) + m_aimErrY;
+            wantPitch = -atan2f(d.z, hyp) * (180.0f / 3.14159265f) + m_aimErrX;
+
+            // rotate toward target at limited speed
+            float maxStep = combatAimSpeed * gpGlobals->interval_per_tick;
+            // Constant-time wrapping avoids a permanent main-thread spin if a bad
+            // engine angle ever reaches this path as +/-infinity.
+            dy = fmodf(wantYaw - m_curAngles.y, 360.0f);
+            if (dy != dy) dy = 0.0f; // NaN/invalid input: do not propagate it
+            if (dy > 180.0f) dy -= 360.0f;
+            if (dy < -180.0f) dy += 360.0f;
+            if (dy > maxStep) dy = maxStep; else if (dy < -maxStep) dy = -maxStep;
+            view.y = m_curAngles.y + dy;
+            dp = wantPitch - m_curAngles.x;
+            if (dp > maxStep) dp = maxStep; else if (dp < -maxStep) dp = -maxStep;
+            view.x = m_curAngles.x + dp;
+
+            aimed = (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f);
+        }
+        else
+        {
+            // Target is between engage_range and detect_range: close distance
+            // without aiming, raising ironsights, or firing until in range.
+            m_aimingAtEnemy = false;
+            m_firing = false;
+            m_crouchFireUntil = 0.0f;
+            m_ironsights = false;
+            m_wantAds = false;
+        }
         bool reactionDone = (now - m_enemySeenTime) >= combatReaction;
-        bool inWeaponRange = (combatEngageRange > 0.0f && dist <= combatEngageRange);
         // Hold fire while the target still has ins_dm spawn protection; bot
         // continues tracking/positioning until protection expires or target shoots.
         bool targetProtected = (!suppressCombat && m_enemyIndex && DMCompat_IsSpawnProtected(m_enemyIndex));
@@ -1258,6 +1342,7 @@ void CInsBot::ThinkAlive()
 
         if (m_nadeState != 0)
         {
+            m_aimingAtEnemy = true;
             UpdateGrenade(now, target, buttons, view);
         }
         else if (m_m203State != 0)
@@ -1308,7 +1393,7 @@ void CInsBot::ThinkAlive()
                         m_firing = false;
                         m_fireStateEnd = now + 0.35f;
                     }
-                    else
+                    else if (allowAim)
                     {
                         m_curAngles = view;
                     }
@@ -1329,12 +1414,24 @@ void CInsBot::ThinkAlive()
                 int   rpm    = (mode == FM_BURST && wp->burstRpm) ? wp->burstRpm : wp->rpm;
                 if (rpm < 30) rpm = 30;
                 float cyc    = 60.0f / (float)rpm;
-                int   burstN = (mode == FM_AUTO) ? 10 : (mode == FM_BURST ? 3 : 1);
 
                 float control = CombatRecoilControl(combat, combatAimError);
+                bool suppress = m_suppressFire || suppressCombat;
+                float tickDt = gpGlobals ? gpGlobals->interval_per_tick : 0.015f;
+                const bool isBolt    = (wp->flags & WF_BOLT) != 0;
+                const bool isSniper  = (wp->flags & WF_SNIPER) != 0;
+                const bool isShotgun = (wp->flags & WF_SHOTGUN) != 0;
+                const bool isPistol  = (wp->combatClass == WC_PISTOL);
+                float semiTapInterval = InsSemiTapInterval(cyc, tickDt, wp->recoil, control,
+                                                           insbot_burst_pause.GetFloat(), suppress);
+                int   burstN = (mode == FM_AUTO)
+                             ? 10
+                             : (mode == FM_BURST
+                                ? 3
+                                : InsSemiBurstCount(isBolt, isSniper, isShotgun, isPistol, suppress));
 
                 bool isM203 = IsHoldingM203();
-                bool useIronsights = insbot_ironsights.GetBool() && engaging && (dist > 300.0f) && !isM203;
+                bool useIronsights = insbot_ironsights.GetBool() && allowAim && (dist > 300.0f) && !isM203;
 
                 if (useIronsights) {
                     if (!m_ironsights) {
@@ -1349,10 +1446,9 @@ void CInsBot::ThinkAlive()
                 bool ironsightsReady = !useIronsights || (now >= m_ironsightTime + 0.4f);
 
                 float muzzlePitchError = wantPitch - (view.x - m_recoilRise);
-                bool sprayAimed = (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f
+                bool sprayAimed = allowAim && (dy < 18.0f && dy > -18.0f && dp < 18.0f && dp > -18.0f
                                    && muzzlePitchError < 18.0f && muzzlePitchError > -18.0f);
                 bool hasAmmo = (GetClipRemaining() > 0);
-                bool suppress = m_suppressFire || suppressCombat;
                 bool baseFireReady = (fireLosNow || suppress) && (inWeaponRange || suppress)
                                   && sprayAimed && (m_reloadUntil <= now) && hasAmmo
                                   && ironsightsReady && !targetProtected;
@@ -1367,25 +1463,28 @@ void CInsBot::ThinkAlive()
 
                 if (!m_firing && canStartFire && now >= m_fireStateEnd)
                 {
-                    // start a new spray / burst / tap
+                    // start a new spray / burst / semi tap-burst
                     m_firing = true;
                     m_burstShots = 0;
                     int fireClass = wp ? wp->combatClass : 0;
-                    if (fireClass >= 0 && fireClass < INSBOT_COMBAT_CLASS_COUNT)
-                        m_roundsFired[fireClass]++;   // Count 1 round fired on burst/tap start
-                    m_nextShotTime = now + cyc;
-                    // Covering fire: SEMI weapons suppress at cyclic rate too —
-                    // a real semi (FAL 650 RPM) should not be throttled by the
-                    // slow combat tap pause. Windows still keep recoil sane.
-                    if (mode == FM_AUTO || mode == FM_BURST || (mode == FM_SEMI && m_suppressFire))
+                    float crouchBurstEnd = now + cyc;
+                    if (mode == FM_AUTO || mode == FM_BURST)
                     {
+                        if (fireClass >= 0 && fireClass < INSBOT_COMBAT_CLASS_COUNT)
+                            m_roundsFired[fireClass]++;   // Count 1 round fired on spray/burst start
+                        m_nextShotTime = now + cyc;
                         // Hold trigger down continuously for the entire burst duration
                         m_fireStateEnd = now + (float)burstN * cyc;
+                        crouchBurstEnd = m_fireStateEnd;
                     }
                     else
                     {
-                        // Semi-auto: tap once, schedule next tap
-                        m_fireStateEnd = now + cyc;
+                        // Semi-auto rapid tap-burst: pulse IN_ATTACK for 1 tick
+                        // per shot with release ticks in between so the engine
+                        // sees a genuine rising edge (m_afButtonPressed & IN_ATTACK).
+                        m_nextShotTime = now;
+                        crouchBurstEnd = now + (float)burstN * semiTapInterval;
+                        m_fireStateEnd = crouchBurstEnd + 0.25f;
                     }
 
                     bool atAssignedPerch = AtSniperPerch(pos);
@@ -1395,7 +1494,7 @@ void CInsBot::ThinkAlive()
                     Vector crouchedTarget = liveTarget;
                     if (crouchRoll && FindShootableTargetPoint(ee, livePos, true,
                                                                crouchedTarget))
-                        m_crouchFireUntil = m_fireStateEnd;
+                        m_crouchFireUntil = crouchBurstEnd;
                     else
                     {
                         m_crouchFireUntil = 0.0f;
@@ -1411,11 +1510,14 @@ void CInsBot::ThinkAlive()
                         // Lost a clear shot, left this weapon class's effective
                         // range, kicked off-target by recoil, or began reloading: release the trigger now.
                         m_firing = false;
-                        float pause = insbot_burst_pause.GetFloat()
-                                    * (0.6f + wp->recoil * 0.18f) * (1.4f - control);
-                        m_fireStateEnd = now + frand(0.8f, 1.25f) * pause;
+                        float pause = suppress
+                                    ? frand(0.08f, 0.18f)
+                                    : insbot_burst_pause.GetFloat()
+                                      * (0.6f + wp->recoil * 0.18f) * (1.4f - control);
+                        float baseEnd = (mode == FM_SEMI && m_nextShotTime > now) ? m_nextShotTime : now;
+                        m_fireStateEnd = baseEnd + frand(0.8f, 1.25f) * pause;
                     }
-                    else if (mode == FM_AUTO || mode == FM_BURST || (mode == FM_SEMI && m_suppressFire))
+                    else if (mode == FM_AUTO || mode == FM_BURST)
                     {
                         if (now < m_fireStateEnd)
                         {
@@ -1442,20 +1544,27 @@ void CInsBot::ThinkAlive()
                     }
                     else
                     {
-                        // Semi-auto tap fire (covering fire uses a short marker
-                        // cadence gap instead of the slow combat tap pause)
-                        if (now >= m_fireStateEnd)
+                        // Semi-auto rapid tap-burst (both combat and covering fire):
+                        // pulse IN_ATTACK for 1 tick when ready and previously released,
+                        // then pause after burstN shots for recoil/cone recovery.
+                        if (m_burstShots >= burstN || now >= m_fireStateEnd)
                         {
                             m_firing = false;
-                            float pause = m_suppressFire
-                                        ? frand(0.05f, 0.12f)
-                                        : insbot_burst_pause.GetFloat() * (0.8f + wp->recoil * 0.15f);
-                            m_fireStateEnd = now + frand(0.8f, 1.2f) * pause;
+                            float pause = suppress
+                                        ? frand(0.08f, 0.18f)
+                                        : insbot_burst_pause.GetFloat()
+                                          * (0.6f + wp->recoil * 0.18f) * (1.4f - control);
+                            float baseEnd = (m_nextShotTime > now) ? m_nextShotTime : now;
+                            m_fireStateEnd = baseEnd + frand(0.8f, 1.25f) * pause;
                         }
-                        else if (m_burstShots == 0)
+                        else if (InsSemiCanPulseNow(now, m_nextShotTime, m_lastButtons, IN_ATTACK))
                         {
                             buttons |= IN_ATTACK;
-                            m_burstShots = 1;
+                            m_burstShots++;
+                            int fireClass = wp ? wp->combatClass : 0;
+                            if (fireClass >= 0 && fireClass < INSBOT_COMBAT_CLASS_COUNT)
+                                m_roundsFired[fireClass]++;
+                            m_nextShotTime = now + semiTapInterval;
                             m_recoilRise += 0.30f * wp->recoil * (1.0f - control);
                             if (m_recoilRise > 6.0f) m_recoilRise = 6.0f;
                         }
@@ -1469,10 +1578,13 @@ void CInsBot::ThinkAlive()
                     m_recoilRise -= 12.0f * gpGlobals->interval_per_tick;
                     if (m_recoilRise < 0) m_recoilRise = 0;
                 }
-                // Save clean pre-recoil base tracking angles so recoil kick does
-                // not double-accumulate into the next frame's aim calculation
-                m_curAngles = view;
-                view.x -= m_recoilRise;
+                // Save clean pre-recoil base tracking angles when actively aiming
+                // so recoil kick does not double-accumulate into next frame's aim.
+                if (allowAim)
+                {
+                    m_curAngles = view;
+                    view.x -= m_recoilRise;
+                }
 
                 // ---- ammo management: unified reload logic ----
                 bool magDry = false;
@@ -1783,7 +1895,7 @@ void CInsBot::ThinkAlive()
                         fwd = 0.0f;
                         side = 0.0f;
                         // Arrived at cover: shoulder weapon for full ADS accuracy
-                        if (insbot_ironsights.GetBool() && (dist > 300.0f) && !IsHoldingM203())
+                        if (insbot_ironsights.GetBool() && allowAim && (dist > 300.0f) && !IsHoldingM203())
                             m_wantAds = true;
                     }
                     // Run upright TO cover, duck only once near it.
@@ -3020,13 +3132,13 @@ overwatch_done:
                       ? m_unstuckSide * insbot_move_speed.GetFloat() * 0.45f
                       : 0.0f;
         // Recovery movement is lane-relative, but it must never steer the
-        // camera. Combat keeps its enemy-facing yaw; a non-engaging bot keeps
+        // camera. Combat keeps its enemy-facing yaw; a non-aiming bot keeps
         // its previous tick yaw instead of following alternating repath axes.
-        float recoveryViewYaw = engaging ? view.y : m_curAngles.y;
+        float recoveryViewYaw = m_aimingAtEnemy ? view.y : m_curAngles.y;
         float rel = (unstuckYaw - recoveryViewYaw) * (3.14159265f / 180.0f);
         fwd  =  along * cosf(rel) - lateral * sinf(rel);
         side = -along * sinf(rel) - lateral * cosf(rel);
-        if (!engaging) view.y = recoveryViewYaw;
+        if (!m_aimingAtEnemy) view.y = recoveryViewYaw;
     }
 
     // Prevent W-keying into enemies with an empty gun
@@ -3045,7 +3157,7 @@ overwatch_done:
 
     ValidateCrouchedFire(buttons, now);
 
-    if (!engaging)
+    if (!m_aimingAtEnemy)
         m_curAngles = view;
 
     extern CfgVar insbot_attack;

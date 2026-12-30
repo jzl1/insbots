@@ -1219,13 +1219,15 @@ int CInsBot::FindVehicleEnemy()
         Vector d = aim - myEye;
         float distSq = d.x * d.x + d.y * d.y + d.z * d.z;
 
+        // Gate on true distance BEFORE applying target-retention hysteresis so
+        // an already-held vehicle cannot stay acquired 25% past maxRange.
+        if (!InsVehicleInRange(distSq, maxRange)) continue;
+
         // Give the currently held vehicle the same 20% distance advantage the
         // infantry scan gives its current target (bot_perceive.cpp:620), so a
         // bot does not flip between two trucks every scan.
         float scoreDistSq = distSq;
         if (idx == m_vehicleEnemyIndex) scoreDistSq *= 0.64f;
-
-        if (!InsVehicleInRange(scoreDistSq, maxRange)) continue;
         if (scoreDistSq > bestDistSq) continue;
 
         if (g_NumSmokeGrenades > 0 && ::LineGoesThroughSmoke(myEye, aim)) continue;
