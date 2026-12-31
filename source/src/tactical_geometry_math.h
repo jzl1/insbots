@@ -378,6 +378,26 @@ inline float CoverElevationBonus(float botZ, float candZ, float threatZ,
     return maxBonus * t * scale;
 }
 
+// Base protection score for a single threat bearing.
+// - Defensive / secondary-flank threats (preferShootOver = false): full
+//   standing walls are top priority (100) over crouch-only cover (55).
+// - Healthy proactive cover toward the primary threat (preferShootOver = true):
+//   shoot-over low sills (crouch-blocked, standing-open) outscore blind tall
+//   walls (110 vs 50) so healthy bots prefer cover they can actively fight over.
+inline float CoverProtectionScore(bool standBlocks, bool crouchBlocks,
+                                  bool preferShootOver)
+{
+    if (preferShootOver)
+    {
+        if (crouchBlocks && !standBlocks) return 110.0f;
+        if (standBlocks)                  return 50.0f;
+        return -60.0f;
+    }
+    if (standBlocks)  return 100.0f;
+    if (crouchBlocks) return 55.0f;
+    return -60.0f;
+}
+
 // Extra firing-geometry & lateral-flank bonus when healthy (proactiveCover).
 // When hurt/reloading/suppressed (aggressiveMode=false), returns 0 so hard
 // full standing cover remains the top priority.
@@ -391,6 +411,7 @@ inline float CoverFiringGeometryBonus(bool aggressiveMode,
                                       float candX, float candY,
                                       float threatX, float threatY)
 {
+    (void)isLowOnly;
     if (!aggressiveMode || sectorCount <= 0) return 0.0f;
     float bonus = 0.0f;
 
@@ -399,9 +420,10 @@ inline float CoverFiringGeometryBonus(bool aggressiveMode,
     bool standBlocks  = ((blockMask  >> sec) & 1u) != 0;
     bool crouchBlocks = ((crouchMask >> sec) & 1u) != 0;
 
-    if (isLowOnly && crouchBlocks && !standBlocks)
+    if (crouchBlocks && !standBlocks)
     {
-        // Waist-high sill/sandbag/crate: ideal standing fire over crouch cover.
+        // Waist-high sill/sandbag/crate (even next to a side/back wall):
+        // ideal standing fire over crouch cover.
         bonus += kCoverLowSillBonus;
     }
     else if (standBlocks)

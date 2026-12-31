@@ -2503,7 +2503,7 @@ void CBotRoster::BuildCoverDatabase()
                 const Vector &dir = sectorDirs[d];
                 const unsigned short bit = (unsigned short)(1u << d);
 
-                Vector eyeS = C + Vector(0, 0, 58);
+                Vector eyeS = C + Vector(0, 0, 60);
                 ray.Init(eyeS, eyeS + dir * rayLen);
                 enginetrace->TraceRay(ray, coverTraceMask, &wf, &tr);
                 if (tr.startsolid || tr.allsolid) { sampleInSolid = true; break; }

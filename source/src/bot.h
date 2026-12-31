@@ -207,7 +207,9 @@ inline bool CoverPointBlocks(const CoverPoint &cp, const Vector &threatPos, bool
 }
 
 // Determine whether an arrived bot should duck behind cover this tick.
-// - Tall/standing cover: stay standing when healthy/loaded/unsuppressed; duck when hurt/reloading/suppressed.
+// - Tall/standing cover: stay standing when healthy/loaded/unsuppressed and
+//   actively aiming; duck when defensive (hurt/reloading/suppressed) or when
+//   temporarily sheltering without aiming/engaging (!allowAim).
 // - Low cover (sandbags/crates): duck when hurt/reloading/suppressed or out of aim range;
 //   when healthy and loaded with an aimable threat, cycle brief standing peeks (1.5s up, 1.2s down).
 inline bool CoverShouldDuck(bool isLowCover, bool hurt, bool reloading,
@@ -218,7 +220,7 @@ inline bool CoverShouldDuck(bool isLowCover, bool hurt, bool reloading,
     if (!isLowCover)
     {
         peekUntil = 0.0f;
-        return defensive;
+        return defensive || !allowAim;
     }
     if (defensive || !allowAim)
     {
@@ -235,6 +237,65 @@ inline bool CoverShouldDuck(bool isLowCover, bool hurt, bool reloading,
         return false;
     }
     return true;
+}
+
+// True when an arrived bot behind tall (non-shoot-over) cover has no standing
+// line of sight to its target and should shelter temporarily without aiming,
+// raising ironsights, or trying to engage through the wall. Instant self-defense:
+// if an enemy flanks into view (losNow == true), shelter ends immediately.
+inline bool CoverTallShelterActive(bool haveCover, bool isLowCover,
+                                   bool arrivedAtCover, bool suppressCombat,
+                                   bool losNow)
+{
+    return haveCover && !isLowCover && arrivedAtCover && !suppressCombat && !losNow;
+}
+
+// Bounded temporary shelter duration behind tall cover:
+// - Defensive (hurt / reloading / suppressed): up to 3.0s so reloads and
+//   suppression finish safely behind the wall.
+// - Healthy breather: brief 1.2s pause before stepping out and advancing.
+inline float CoverShelterDuration(bool defensive)
+{
+    return defensive ? 3.0f : 1.2f;
+}
+
+// True while a bot sheltering behind tall cover should remain held behind the
+// wall (including after m_enemyIndex expires when LOS is broken). Defensive
+// shelter exits as soon as hurt/reloading/suppressed all clear or shelterUntil
+// elapses; healthy breathers exit when shelterUntil elapses or losNow returns.
+inline bool CoverShouldHoldTallShelter(bool haveCover, bool isLowCover,
+                                       bool arrivedAtCover, bool losNow,
+                                       bool hurt, bool reloading, bool suppressed,
+                                       bool shelterWasDefensive,
+                                       float now, float shelterUntil)
+{
+    if (!haveCover || isLowCover || !arrivedAtCover || losNow) return false;
+    if (shelterUntil <= 0.0f || now >= shelterUntil) return false;
+    if (shelterWasDefensive)
+        return hurt || reloading || suppressed;
+    return true;
+}
+
+// Pick the nearest open standing-height sector adjacent to threatSec so a bot
+// sheltering behind a tall wall watches the corner edge instead of staring
+// straight into solid brick. Returns fallbackYaw if all sectors are blocked.
+inline float CoverShelterWatchYaw(unsigned short blockMask, int threatSec,
+                                  float fallbackYaw)
+{
+    int base = threatSec % COVER_SECTORS;
+    if (base < 0) base += COVER_SECTORS;
+    if (!CoverMaskHas(blockMask, base))
+        return (float)base * COVER_SECTOR_DEG;
+    for (int d = 1; d <= COVER_SECTORS / 2; ++d)
+    {
+        int secPos = (base + d) % COVER_SECTORS;
+        if (!CoverMaskHas(blockMask, secPos))
+            return (float)secPos * COVER_SECTOR_DEG;
+        int secNeg = (base + COVER_SECTORS - d) % COVER_SECTORS;
+        if (!CoverMaskHas(blockMask, secNeg))
+            return (float)secNeg * COVER_SECTOR_DEG;
+    }
+    return fallbackYaw;
 }
 
 // Per-bot temporary cover-spot blacklist (prevents stuck/teleported bots from
@@ -744,6 +805,9 @@ private:
     Vector m_lastExposedPos;
     float  m_coverPeekUntil;   // low-cover standing peek end time
     float  m_coverNextPeek;    // earliest time to start next low-cover peek
+    float  m_coverShelterUntil;      // deadline for temporary no-engage shelter behind tall cover
+    bool   m_coverShelterDefensive;  // true if tall shelter was entered for hurt/reload/suppression
+    float  m_coverProactiveCooldown; // prevent immediate re-duck into tall cover after shelter exit
     int    m_avoidCoverIdx[COVER_AVOID_SLOTS];   // recently failed/stuck cover spots
     float  m_avoidCoverUntil[COVER_AVOID_SLOTS]; // expiry times for m_avoidCoverIdx
 
@@ -975,7 +1039,7 @@ bool   m_chosenCoverIsLow;  // true if accepted cover is low-only (crate/sandbag
     bool  CanShootMarker(const Vector &marker) const;         // covering-fire probe: eye->marker world trace
     bool  FindCover(const Vector &threat, Vector &out) const; // nearby spot hidden from threat
     bool  IsPositionExposed(const Vector &myPos, const Vector &threatPos) const;
-float EvaluateCover(const CoverPoint &cp, const Vector &threatPos) const;
+float EvaluateCover(const CoverPoint &cp, const Vector &threatPos, bool preferShootOver = false) const;
 bool  ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow = 0, float maxDistOverride = 0.0f, bool aggressiveMode = false, bool hurtMode = false);
     void  AbandonCoverSpot(float now, bool blacklist = true, float cooldown = 10.0f);
     void  OnArrivedAtCover(const Vector &pos);

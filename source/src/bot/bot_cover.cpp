@@ -98,12 +98,12 @@ bool CInsBot::IsPositionExposed(const Vector &myPos, const Vector &threatPos) co
     return true; // no protective cover point within 75u on this floor
 }
 
-float CInsBot::EvaluateCover(const CoverPoint &cp, const Vector &threatPos) const
+float CInsBot::EvaluateCover(const CoverPoint &cp, const Vector &threatPos, bool preferShootOver) const
 {
     int sec = CoverSectorFor(cp.pos, threatPos);
-    if (CoverMaskHas(cp.blockMask, sec))  return 100.0f;  // full standing protection
-    if (CoverMaskHas(cp.crouchMask, sec)) return 55.0f;   // protects if we duck behind it
-    return -60.0f;                                        // exposed from this bearing
+    bool standBlocks  = CoverMaskHas(cp.blockMask, sec);
+    bool crouchBlocks = CoverMaskHas(cp.crouchMask, sec);
+    return tactical_geo::CoverProtectionScore(standBlocks, crouchBlocks, preferShootOver);
 }
 
 bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int &outTier, bool *outIsLow, float maxDistOverride, bool aggressiveMode, bool hurtMode)
@@ -346,7 +346,8 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
             worst = 1e30f;
             for (int ti = 0; ti < threatCount; ++ti)
             {
-                float sc = EvaluateCover(cp, threats[ti]);
+                bool preferShootOver = aggressiveMode && (ti == 0);
+                float sc = EvaluateCover(cp, threats[ti], preferShootOver);
                 if (sc < worst)
                 {
                     worst = sc;
@@ -472,7 +473,17 @@ bool CInsBot::ChooseCoverSpot(const Vector &primaryThreat, Vector &outSpot, int 
 
     outSpot = bp->pos;
     outTier = bp->tier;
-    if (outIsLow) *outIsLow = (bp->isLowOnly != 0);
+    bool chosenIsLow = (bp->isLowOnly != 0);
+    if (!chosenIsLow && hasPrimary)
+    {
+        int primarySec = CoverSectorFor(bp->pos, primaryThreat);
+        if (!CoverMaskHas(bp->blockMask, primarySec)
+            && CoverMaskHas(bp->crouchMask, primarySec))
+        {
+            chosenIsLow = true;
+        }
+    }
+    if (outIsLow) *outIsLow = chosenIsLow;
 
     if (bestIdx != m_ownedCoverIdx)
     {
@@ -504,6 +515,8 @@ void CInsBot::AbandonCoverSpot(float now, bool blacklist, float cooldown)
     m_chosenCoverIsLow = false;
     m_coverPeekUntil = 0.0f;
     m_coverNextPeek = 0.0f;
+    m_coverShelterUntil = 0.0f;
+    m_coverShelterDefensive = false;
     m_coverUntil = 0.0f;
     m_nextSquadCoverPick = 0.0f;
 }

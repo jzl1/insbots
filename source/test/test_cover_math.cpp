@@ -200,6 +200,8 @@ static void Test_PeekAndPosture()
           "tall cover ducks when reloading");
     Check(CoverShouldDuck(false, false, false, true, true, 10.0f, peekUntil, nextPeek),
           "tall cover ducks when suppressed");
+    Check(CoverShouldDuck(false, false, false, false, false, 10.0f, peekUntil, nextPeek),
+          "tall cover ducks when sheltering without aiming");
 
     // Low cover: defensive or no aimable target stays ducked
     peekUntil = 0.0f; nextPeek = 10.6f;
@@ -268,6 +270,60 @@ static void Test_CoverAvoidRing()
           "expired slot reused before evicting live entries");
 }
 
+static void Test_TallCoverShelter()
+{
+    // Shelter activates only when arrived behind tall cover with no LOS and not suppressing.
+    Check(CoverTallShelterActive(true, false, true, false, false),
+          "arrived behind tall cover with no LOS activates shelter");
+    Check(!CoverTallShelterActive(true, false, true, false, true),
+          "flanking enemy with LOS immediately cancels tall-cover shelter");
+    Check(!CoverTallShelterActive(true, true, true, false, false),
+          "low shoot-over cover never enters tall-cover shelter");
+    Check(!CoverTallShelterActive(true, false, false, false, false),
+          "en-route bot before cover arrival does not enter tall-cover shelter");
+    Check(!CoverTallShelterActive(true, false, true, true, false),
+          "covering-fire suppression order does not enter tall-cover shelter");
+    Check(!CoverTallShelterActive(false, false, true, false, false),
+          "without active cover spot shelter is inactive");
+
+    // Healthy breather: holds until CoverShelterDuration(false), then exits.
+    float healthyEnd = 10.0f + CoverShelterDuration(false);
+    Check(CoverShouldHoldTallShelter(true, false, true, false, false, false, false,
+                                     false, 10.5f, healthyEnd),
+          "healthy tall-cover breather holds before deadline");
+    Check(!CoverShouldHoldTallShelter(true, false, true, false, false, false, false,
+                                      false, healthyEnd, healthyEnd),
+          "healthy tall-cover breather exits at deadline");
+    Check(!CoverShouldHoldTallShelter(true, false, true, true, false, false, false,
+                                      false, 10.5f, healthyEnd),
+          "healthy tall-cover breather exits immediately when enemy enters LOS");
+
+    // Defensive shelter: holds past 1.2s lose_time while reloading, exits as soon as reload ends.
+    float defEnd = 10.0f + CoverShelterDuration(true);
+    Check(defEnd > 12.0f, "defensive shelter cap exceeds 1.2s lose_time");
+    Check(CoverShouldHoldTallShelter(true, false, true, false, false, true, false,
+                                     true, 11.8f, defEnd),
+          "reloading bot stays sheltered behind tall cover past lose_time");
+    Check(!CoverShouldHoldTallShelter(true, false, true, false, false, false, false,
+                                      true, 11.9f, defEnd),
+          "reloading bot leaves tall shelter immediately once reload finishes");
+    Check(CoverShouldHoldTallShelter(true, false, true, false, true, false, false,
+                                     true, 12.5f, defEnd),
+          "hurt bot stays sheltered behind tall cover until defensive cap");
+    Check(!CoverShouldHoldTallShelter(true, false, true, false, true, false, false,
+                                      true, defEnd, defEnd),
+          "hurt bot exits tall shelter at defensive cap instead of camping forever");
+
+    // Watch yaw picks nearest open sector adjacent to threat instead of facing brick.
+    unsigned short eastWall = (unsigned short)((1u << 0) | (1u << 11)); // sectors 0 and 11 blocked, 1 open
+    float watchYaw = CoverShelterWatchYaw(eastWall, 0, 180.0f);
+    Check(fabsf(watchYaw - COVER_SECTOR_DEG) < 0.01f,
+          "shelter watch yaw points toward nearest open adjacent sector");
+    unsigned short closedBox = (unsigned short)((1u << COVER_SECTORS) - 1u);
+    Check(fabsf(CoverShelterWatchYaw(closedBox, 0, 123.0f) - 123.0f) < 0.01f,
+          "fully enclosed box keeps fallback yaw");
+}
+
 int main()
 {
     printf("cover math unit tests (COVER_SECTORS=%d)\n", COVER_SECTORS);
@@ -279,6 +335,7 @@ int main()
     Test_BlocksPredicate();
     Test_PeekAndPosture();
     Test_CoverAvoidRing();
+    Test_TallCoverShelter();
     printf("\npassed: %d  failed: %d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

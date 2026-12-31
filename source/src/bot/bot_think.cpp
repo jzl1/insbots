@@ -349,6 +349,8 @@ void CInsBot::ThinkDeadReset(float now)
     m_chosenCoverTier = 0; m_chosenCoverIsLow = false;
     m_nextExposedCheck = 0.0f; m_lastExposed = true; m_lastExposedPos = Vector(0, 0, 0);
     m_coverPeekUntil = 0.0f; m_coverNextPeek = 0.0f;
+    m_coverShelterUntil = 0.0f; m_coverShelterDefensive = false;
+    m_coverProactiveCooldown = 0.0f;
     for (int ci = 0; ci < COVER_AVOID_SLOTS; ++ci)
     {
         m_avoidCoverIdx[ci] = -1;
@@ -1302,7 +1304,13 @@ void CInsBot::ThinkAlive()
         float hyp = sqrtf(d.x * d.x + d.y * d.y);
         float dist = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
         bool inWeaponRange = InsTargetInEngageRange(dist, combatEngageRange);
-        bool allowAim = InsShouldAimAtTarget(suppressCombat, dist, combatEngageRange);
+        bool atCoverSpotNow = m_haveCover
+                           && CoverSpotArrived(pos.x, pos.y, pos.z,
+                                               m_coverSpot.x, m_coverSpot.y, m_coverSpot.z);
+        bool shelteringBehindTallCover = CoverTallShelterActive(
+            m_haveCover, m_chosenCoverIsLow, atCoverSpotNow, suppressCombat, losNow);
+        bool allowAim = InsShouldAimAtTarget(suppressCombat, dist, combatEngageRange)
+                     && !shelteringBehindTallCover;
 
         float wantYaw = view.y;
         float wantPitch = view.x;
@@ -1811,7 +1819,7 @@ void CInsBot::ThinkAlive()
                 {
                     proactiveCover = true;
                 }
-                else if (losNow && dist > 250.0f)
+                else if (losNow && dist > 250.0f && now >= m_coverProactiveCooldown)
                 {
                     Vector threat = pi ? pi->GetAbsOrigin() : m_enemyLastPos;
                     float mdx = pos.x - m_lastExposedPos.x;
@@ -1937,7 +1945,10 @@ void CInsBot::ThinkAlive()
                     if (m_haveCover && insbot_cover_v2.GetBool() && m_ownedCoverIdx >= 0)
                     {
                         const CoverPoint *ownedCp = g_Bots.CoverAt(m_ownedCoverIdx);
-                        if (ownedCp
+                        bool tallShelterExpired = !m_chosenCoverIsLow
+                                               && m_coverShelterUntil > 0.0f
+                                               && now >= m_coverShelterUntil;
+                        if (ownedCp && !tallShelterExpired
                             && CoverSpotArrived(pos.x, pos.y, pos.z,
                                                 m_coverSpot.x, m_coverSpot.y, m_coverSpot.z)
                             && CoverPointBlocks(*ownedCp, threat, m_chosenCoverIsLow || ((m_lastButtons & IN_DUCK) != 0)))
@@ -1975,6 +1986,8 @@ void CInsBot::ThinkAlive()
                     {
                         m_haveCover = true; m_coverUntil = now + 3.0f;
                         m_chosenCoverTier = chosenTier; m_chosenCoverIsLow = chosenLow;
+                        m_coverShelterUntil = 0.0f;
+                        m_coverShelterDefensive = false;
                         if (!hadCover)
                         {
                             m_coverPeekUntil = 0.0f;
@@ -1988,6 +2001,7 @@ void CInsBot::ThinkAlive()
                         m_chosenCoverTier = 0;
                         m_chosenCoverIsLow = false;
                         m_coverPeekUntil = 0.0f; m_coverNextPeek = 0.0f;
+                        m_coverShelterUntil = 0.0f; m_coverShelterDefensive = false;
                         m_coverUntil = now + 1.0f; // Throttle re-queries for 1.0s
                         // Open-field fallback: if proactive cover failed (no cover within 350u),
                         // drop to crouch in place to minimize silhouette while firing.
@@ -2011,6 +2025,8 @@ void CInsBot::ThinkAlive()
                         // Sights down while in transit: allows 100% walk speed instead of
                         // the engine's 35% ADS penalty, while weapon fire continues.
                         m_wantAds = false;
+                        m_coverShelterUntil = 0.0f;
+                        m_coverShelterDefensive = false;
                     }
                     else
                     {
@@ -2020,19 +2036,64 @@ void CInsBot::ThinkAlive()
                         fwd = 0.0f;
                         side = 0.0f;
                         OnArrivedAtCover(pos);
-                        // Arrived at cover: shoulder weapon for full ADS accuracy
-                        if (insbot_ironsights.GetBool() && allowAim && (dist > 300.0f) && !IsHoldingM203())
-                            m_wantAds = true;
+
+                        if (shelteringBehindTallCover)
+                        {
+                            // Behind a tall wall with no standing LOS: treat as
+                            // temporary shelter only — do not ADS or aim into brick.
+                            bool defShelter = hurt || reloadActive || (m_reloadUntil > now) || suppressed;
+                            if (m_coverShelterUntil <= 0.0f)
+                            {
+                                m_coverShelterDefensive = defShelter;
+                                m_coverShelterUntil = now + CoverShelterDuration(defShelter);
+                            }
+                            else if (defShelter && !m_coverShelterDefensive)
+                            {
+                                m_coverShelterDefensive = true;
+                                float defEnd = now + CoverShelterDuration(true);
+                                if (defEnd > m_coverShelterUntil) m_coverShelterUntil = defEnd;
+                            }
+                            m_wantAds = false;
+                            m_ironsights = false;
+
+                            // Watch the nearest open corner sector instead of staring
+                            // straight into the solid wall.
+                            if (m_ownedCoverIdx >= 0)
+                            {
+                                const CoverPoint *scp = g_Bots.CoverAt(m_ownedCoverIdx);
+                                if (scp)
+                                {
+                                    int threatSec = CoverSectorFor(scp->pos, threat);
+                                    float watchYaw = CoverShelterWatchYaw(scp->blockMask, threatSec, m_curAngles.y);
+                                    float step = combatAimSpeed * gpGlobals->interval_per_tick;
+                                    float wdy = engage_facing::WrapAngleDelta(watchYaw - m_curAngles.y);
+                                    if (wdy > step) wdy = step; else if (wdy < -step) wdy = -step;
+                                    view.y = m_curAngles.y + wdy;
+                                    float wdp = -m_curAngles.x;
+                                    if (wdp > step) wdp = step; else if (wdp < -step) wdp = -step;
+                                    view.x = m_curAngles.x + wdp;
+                                    m_curAngles = view;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            m_coverShelterUntil = 0.0f;
+                            m_coverShelterDefensive = false;
+                            // Arrived at shootable cover with LOS: shoulder weapon for ADS accuracy
+                            if (insbot_ironsights.GetBool() && allowAim && losNow && (dist > 300.0f) && !IsHoldingM203())
+                                m_wantAds = true;
+                        }
                     }
                     // Run upright TO cover; once near it, use stance appropriate
-                    // to cover height: tall cover stays upright unless defensive
-                    // (hurt/reloading/suppressed), while low cover cycles brief
-                    // standing peeks to return fire over sandbags/crates.
+                    // to cover height: tall cover ducks when defensive or sheltering
+                    // without LOS, while low cover cycles brief standing peeks to
+                    // return fire over sandbags/crates.
                     {
                         float duckRadius = (insbot_cover_v2.GetBool() && m_chosenCoverIsLow) ? 56.0f : kCoverArrivalXY;
                         if (fabsf(pos.z - m_coverSpot.z) <= kCoverArrivalMaxDZ && coverDist < duckRadius)
                         {
-                            if (CoverShouldDuck(m_chosenCoverIsLow, hurt, reloadActive,
+                            if (CoverShouldDuck(m_chosenCoverIsLow, hurt, reloadActive || (m_reloadUntil > now),
                                                 suppressed, allowAim, now,
                                                 m_coverPeekUntil, m_coverNextPeek))
                             {
@@ -2060,24 +2121,40 @@ void CInsBot::ThinkAlive()
                         else if (!s_coverArrived[mySlot])
                         {
                             s_coverArrived[mySlot] = 1;
-                            BotDbg("[insbots] %s COVER arrived: dist=%.0f pos=(%.0f,%.0f) low=%d ads=%d duck=%d\n",
+                            BotDbg("[insbots] %s COVER arrived: dist=%.0f pos=(%.0f,%.0f) low=%d ads=%d duck=%d shelter=%d\n",
                                    m_name, coverDist, pos.x, pos.y,
                                    m_chosenCoverIsLow ? 1 : 0, m_wantAds ? 1 : 0,
-                                   (buttons & IN_DUCK) ? 1 : 0);
+                                   (buttons & IN_DUCK) ? 1 : 0,
+                                   shelteringBehindTallCover ? 1 : 0);
                         }
                     }
 
-                    // Exit condition: if arrived at cover and line of sight to enemy is
-                    // lost for >= lose_time, break cover and resume advancing.
-                    if (!losNow && (now - m_enemyLastSeen >= insbot_lose_time.GetFloat()) && !hurt)
+                    // Exit condition:
+                    // - Tall cover shelter: leave once the temporary shelter window
+                    //   expires (or defensive reload/suppression clears), blacklisting
+                    //   the wall briefly so the bot advances instead of ping-ponging.
+                    // - Low cover / normal cover: leave after insbot_lose_time without LOS.
+                    bool tallShelterActive = CoverShouldHoldTallShelter(
+                        m_haveCover, m_chosenCoverIsLow, atCover, losNow,
+                        hurt, m_reloadUntil > now, suppressed,
+                        m_coverShelterDefensive, now, m_coverShelterUntil);
+                    if (shelteringBehindTallCover && !tallShelterActive)
                     {
+                        if (insbot_debug.GetBool())
+                            BotDbg("[insbots] %s COVER exit: tall shelter finished, advancing\n", m_name);
+                        AbandonCoverSpot(now, true, 5.0f);
+                        if (!hurt && !suppressed && m_reloadUntil <= now)
+                            m_coverProactiveCooldown = now + 3.0f;
+                    }
+                    else if (!losNow && (now - m_enemyLastSeen >= insbot_lose_time.GetFloat()) && !hurt
+                             && !tallShelterActive)
+                    {
+                        bool wasTall = !m_chosenCoverIsLow;
                         if (insbot_debug.GetBool())
                             BotDbg("[insbots] %s COVER exit: LOS lost >= %.1fs, breaking cover to advance\n",
                                    m_name, insbot_lose_time.GetFloat());
-                        m_haveCover = false;
-                        m_chosenCoverTier = 0;
-                        m_chosenCoverIsLow = false;
-                        g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
+                        AbandonCoverSpot(now, wasTall, wasTall ? 5.0f : 0.0f);
+                        if (wasTall) m_coverProactiveCooldown = now + 3.0f;
                     }
                 }
             }
@@ -2180,14 +2257,56 @@ void CInsBot::ThinkAlive()
     // ---------------- navigation: objectives, else roam ----------------
     if (!engaging)
     {
+        bool holdingPostCombatShelter = false;
         if (m_haveCover)
         {
-            if (insbot_debug.GetBool())
-                BotDbg("[insbots] %s COVER exit: combat ended, breaking cover to advance\n", m_name);
-            m_haveCover = false;
-            m_chosenCoverTier = 0;
-            m_chosenCoverIsLow = false;
-            g_Bots.ReleaseCoverOwnership((int)(this - g_Bots.m_bots));
+            int hp = m_info->GetHealth();
+            bool hurt = (hp > 0 && hp <= insbot_cover_health.GetInt());
+            bool suppressed = now < m_suppressedUntil;
+            bool reloading = (m_reloadUntil > now);
+            bool atCover = CoverSpotArrived(pos.x, pos.y, pos.z,
+                                            m_coverSpot.x, m_coverSpot.y, m_coverSpot.z);
+            if (!g_ForceGotoActive && !earlyAntiboxPending
+                && CoverShouldHoldTallShelter(m_haveCover, m_chosenCoverIsLow, atCover, false,
+                                              hurt, reloading, suppressed,
+                                              m_coverShelterDefensive, now, m_coverShelterUntil))
+            {
+                // Finish temporary tall-cover shelter (e.g., reloading or waiting out
+                // suppression) even after m_enemyIndex expires at insbot_lose_time.
+                holdingPostCombatShelter = true;
+                fwd = 0.0f;
+                side = 0.0f;
+                buttons |= IN_DUCK;
+                OnArrivedAtCover(pos);
+                m_wantAds = false;
+                m_ironsights = false;
+                if (m_ownedCoverIdx >= 0)
+                {
+                    const CoverPoint *scp = g_Bots.CoverAt(m_ownedCoverIdx);
+                    if (scp)
+                    {
+                        int threatSec = CoverSectorFor(scp->pos, m_enemyLastPos);
+                        float watchYaw = CoverShelterWatchYaw(scp->blockMask, threatSec, m_curAngles.y);
+                        float step = insbot_aim_speed.GetFloat() * gpGlobals->interval_per_tick;
+                        float wdy = engage_facing::WrapAngleDelta(watchYaw - m_curAngles.y);
+                        if (wdy > step) wdy = step; else if (wdy < -step) wdy = -step;
+                        view.y = m_curAngles.y + wdy;
+                        float wdp = -m_curAngles.x;
+                        if (wdp > step) wdp = step; else if (wdp < -step) wdp = -step;
+                        view.x = m_curAngles.x + wdp;
+                        m_curAngles = view;
+                    }
+                }
+            }
+            else
+            {
+                bool wasTall = !m_chosenCoverIsLow;
+                if (insbot_debug.GetBool())
+                    BotDbg("[insbots] %s COVER exit: %s, breaking cover to advance\n",
+                           m_name, wasTall ? "tall shelter finished" : "combat ended");
+                AbandonCoverSpot(now, wasTall, wasTall ? 5.0f : 0.0f);
+                if (wasTall) m_coverProactiveCooldown = now + 3.0f;
+            }
         }
         m_firing = false;
 
@@ -2243,6 +2362,8 @@ void CInsBot::ThinkAlive()
 
 
 
+        if (!holdingPostCombatShelter)
+        {
         // Check for enemy groups to smoke
         MaybeSmokeEnemyGroup(now, m_info->GetTeamIndex());
 
@@ -2901,6 +3022,7 @@ void CInsBot::ThinkAlive()
         {
             SteerRoam(fwd, side, buttons, view);
         }
+        } // !holdingPostCombatShelter
 
 overwatch_done:
         // occasional reload when completely calm (never during covering fire —

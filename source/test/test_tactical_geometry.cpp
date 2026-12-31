@@ -213,6 +213,27 @@ static void TestHeightAndAngleCombatCover()
           "healthy corner peek on lateral flank gets both bonuses");
     CHECK(bunkerRetreat == 0.0f, "blind bunker straight behind gets no aggressive firing bonus");
     CHECK(defensiveBonus == 0.0f, "defensive hurt/reload mode applies no aggressive firing bonus");
+
+    // Healthy bots prefer shoot-over low cover over tall walls; defensive bots prefer tall walls.
+    float healthyLow  = CoverProtectionScore(false, true, true);
+    float healthyTall = CoverProtectionScore(true, true, true);
+    float defLow      = CoverProtectionScore(false, true, false);
+    float defTall     = CoverProtectionScore(true, true, false);
+    CHECK(healthyLow > healthyTall + 50.0f,
+          "healthy proactive cover strongly prefers shoot-over low cover over tall wall");
+    CHECK(defTall > defLow + 40.0f,
+          "defensive cover strongly prefers full standing tall wall over low cover");
+    CHECK(CoverProtectionScore(false, false, true) < 0.0f
+          && CoverProtectionScore(false, false, false) < 0.0f,
+          "exposed cover scores negative in both modes");
+
+    // Low sill next to a tall flank wall (isLowOnly=false, threat sector crouch-only) still gets sill bonus.
+    unsigned short flankWallBlock  = (1u << 3) | (1u << 4) | (1u << 5);
+    unsigned short flankWallCrouch = flankWallBlock | (1u << 0);
+    float mixedSillBonus = CoverFiringGeometryBonus(true, false, flankWallBlock, flankWallCrouch, 0, 12,
+                                                    0.0f, 0.0f, 0.0f, 150.0f, 500.0f, 0.0f);
+    CHECK(mixedSillBonus >= kCoverLowSillBonus + kCoverLateralFlankBonus - 0.1f,
+          "mixed tall-flank + low-front sill earns full shoot-over sill bonus");
 }
 
 int main()
