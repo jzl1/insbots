@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   # ============================================================================
-  # 1. Gate Scheduled Builds on New Code / Build Script Commits Since `nightly`
+  # 1. Gate Scheduled Builds on New Code / Build Script Commits Since Last Release
   # ============================================================================
   check-changes:
     name: Check for New Commits
@@ -50,6 +50,9 @@ jobs:
       should_build: ${{ steps.gate.outputs.should_build }}
       release_mode: ${{ steps.gate.outputs.release_mode }}
       prev_nightly_sha: ${{ steps.gate.outputs.prev_nightly_sha }}
+      nightly_base_sha: ${{ steps.gate.outputs.nightly_base_sha }}
+      nightly_base_label: ${{ steps.gate.outputs.nightly_base_label }}
+      nightly_base_kind: ${{ steps.gate.outputs.nightly_base_kind }}
       build_time: ${{ steps.gate.outputs.build_time }}
       base_version: ${{ steps.gate.outputs.base_version }}
       version_suffix: ${{ steps.gate.outputs.version_suffix }}
@@ -73,7 +76,49 @@ jobs:
 
           BUILD_TIME=$(LC_ALL=C date -u '+%b %d %Y %H:%M:%S')
           PREV_NIGHTLY=$(git rev-parse --verify "refs/tags/nightly^{commit}" 2>/dev/null || true)
+          LATEST_VERSION_TAG=$(git -c versionsort.suffix=- tag --merged "$HEAD_SHA" --list 'v[0-9]*' --sort=-v:refname | sed -n '1p')
+          LATEST_VERSION_SHA=""
+          if [ -n "$LATEST_VERSION_TAG" ]; then
+            LATEST_VERSION_SHA=$(git rev-parse --verify "refs/tags/${LATEST_VERSION_TAG}^{commit}" 2>/dev/null || true)
+          fi
+
+          # Pick whichever ancestor release tag (`nightly` or latest merged `v[0-9]*`)
+          # is closest to HEAD; prefer the versioned tag on a tie.
+          NIGHTLY_BASE_SHA=""
+          NIGHTLY_BASE_LABEL=""
+          NIGHTLY_BASE_KIND=""
+
+          PREV_NIGHTLY_IS_ANCESTOR="false"
+          if [ -n "$PREV_NIGHTLY" ] && git merge-base --is-ancestor "$PREV_NIGHTLY" "$HEAD_SHA" 2>/dev/null; then
+            PREV_NIGHTLY_IS_ANCESTOR="true"
+          fi
+
+          if [ "$PREV_NIGHTLY_IS_ANCESTOR" = "true" ] && [ -n "$LATEST_VERSION_SHA" ]; then
+            NIGHTLY_DIST=$(git rev-list --count "${PREV_NIGHTLY}..${HEAD_SHA}")
+            VERSION_DIST=$(git rev-list --count "${LATEST_VERSION_SHA}..${HEAD_SHA}")
+            if [ "$VERSION_DIST" -le "$NIGHTLY_DIST" ]; then
+              NIGHTLY_BASE_SHA="$LATEST_VERSION_SHA"
+              NIGHTLY_BASE_LABEL="$LATEST_VERSION_TAG"
+              NIGHTLY_BASE_KIND="versioned"
+            else
+              NIGHTLY_BASE_SHA="$PREV_NIGHTLY"
+              NIGHTLY_BASE_LABEL="${PREV_NIGHTLY:0:7}"
+              NIGHTLY_BASE_KIND="nightly"
+            fi
+          elif [ "$PREV_NIGHTLY_IS_ANCESTOR" = "true" ]; then
+            NIGHTLY_BASE_SHA="$PREV_NIGHTLY"
+            NIGHTLY_BASE_LABEL="${PREV_NIGHTLY:0:7}"
+            NIGHTLY_BASE_KIND="nightly"
+          elif [ -n "$LATEST_VERSION_SHA" ]; then
+            NIGHTLY_BASE_SHA="$LATEST_VERSION_SHA"
+            NIGHTLY_BASE_LABEL="$LATEST_VERSION_TAG"
+            NIGHTLY_BASE_KIND="versioned"
+          fi
+
           echo "prev_nightly_sha=${PREV_NIGHTLY}" >> "$GITHUB_OUTPUT"
+          echo "nightly_base_sha=${NIGHTLY_BASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "nightly_base_label=${NIGHTLY_BASE_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "nightly_base_kind=${NIGHTLY_BASE_KIND}" >> "$GITHUB_OUTPUT"
           echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
 
           SHOULD_BUILD="false"
@@ -83,17 +128,17 @@ jobs:
             SHOULD_BUILD="true"
             MODE="${INPUT_RELEASE_MODE:-none}"
             echo "Manual dispatch triggered (release_mode=${MODE})."
-          elif [ -z "$PREV_NIGHTLY" ]; then
-            echo "No existing 'nightly' tag found — scheduling initial nightly build."
+          elif [ -z "$NIGHTLY_BASE_SHA" ]; then
+            echo "No existing ancestor release tag ('nightly' or 'v*') found — scheduling initial nightly build."
             SHOULD_BUILD="true"
             MODE="nightly"
-          elif [ "$PREV_NIGHTLY" = "$HEAD_SHA" ]; then
-            echo "HEAD (${HEAD_SHA:0:7}) matches existing 'nightly' tag — skipping compile."
-          elif git diff --quiet "$PREV_NIGHTLY" "$HEAD_SHA" -- source/ linux/ compile_msvc.bat insbots_companion.sp translations/ insbots.vdf; then
-            echo "No changes in source/, linux/, compile_msvc.bat, insbots_companion.sp, translations/, or insbots.vdf since nightly (${PREV_NIGHTLY:0:7}..${HEAD_SHA:0:7}) — skipping compile."
+          elif [ "$NIGHTLY_BASE_SHA" = "$HEAD_SHA" ]; then
+            echo "HEAD (${HEAD_SHA:0:7}) matches latest release baseline (${NIGHTLY_BASE_LABEL}) — skipping compile."
+          elif git diff --quiet "$NIGHTLY_BASE_SHA" "$HEAD_SHA" -- source/ linux/ compile_msvc.bat insbots_companion.sp translations/ insbots.vdf; then
+            echo "No changes in source/, linux/, compile_msvc.bat, insbots_companion.sp, translations/, or insbots.vdf since ${NIGHTLY_BASE_LABEL} (${NIGHTLY_BASE_SHA:0:7}..${HEAD_SHA:0:7}) — skipping compile."
           else
-            echo "Detected code/build changes since nightly (${PREV_NIGHTLY:0:7}..${HEAD_SHA:0:7}):"
-            git diff --stat "$PREV_NIGHTLY" "$HEAD_SHA" -- source/ linux/ compile_msvc.bat insbots_companion.sp translations/ insbots.vdf
+            echo "Detected code/build changes since ${NIGHTLY_BASE_LABEL} (${NIGHTLY_BASE_SHA:0:7}..${HEAD_SHA:0:7}):"
+            git diff --stat "$NIGHTLY_BASE_SHA" "$HEAD_SHA" -- source/ linux/ compile_msvc.bat insbots_companion.sp translations/ insbots.vdf
             SHOULD_BUILD="true"
             MODE="nightly"
           fi
@@ -105,7 +150,10 @@ jobs:
             fi
             BASE_VERSION="${INPUT_RELEASE_TAG#[vV]}"
           else
-            LATEST_TAG=$(git -c versionsort.suffix=- tag --list 'v[0-9]*' --sort=-v:refname | sed -n '1p')
+            LATEST_TAG="${LATEST_VERSION_TAG}"
+            if [ -z "$LATEST_TAG" ]; then
+              LATEST_TAG=$(git -c versionsort.suffix=- tag --list 'v[0-9]*' --sort=-v:refname | sed -n '1p')
+            fi
             if [ -n "$LATEST_TAG" ]; then
               BASE_VERSION="${LATEST_TAG#[vV]}"
             else
@@ -310,6 +358,9 @@ jobs:
         env:
           RELEASE_MODE: ${{ needs.check-changes.outputs.release_mode }}
           PREV_NIGHTLY_SHA: ${{ needs.check-changes.outputs.prev_nightly_sha }}
+          NIGHTLY_BASE_SHA: ${{ needs.check-changes.outputs.nightly_base_sha }}
+          NIGHTLY_BASE_LABEL: ${{ needs.check-changes.outputs.nightly_base_label }}
+          NIGHTLY_BASE_KIND: ${{ needs.check-changes.outputs.nightly_base_kind }}
           BUILD_TIME: ${{ needs.check-changes.outputs.build_time }}
           BASE_VERSION: ${{ needs.check-changes.outputs.base_version }}
           VERSION_SUFFIX: ${{ needs.check-changes.outputs.version_suffix }}
@@ -373,7 +424,9 @@ jobs:
           import os, re, subprocess
 
           mode = os.environ["RELEASE_MODE"]
-          prev_nightly = os.environ.get("PREV_NIGHTLY_SHA", "").strip()
+          nightly_base_sha = os.environ.get("NIGHTLY_BASE_SHA", "").strip()
+          nightly_base_label = os.environ.get("NIGHTLY_BASE_LABEL", "").strip()
+          nightly_base_kind = os.environ.get("NIGHTLY_BASE_KIND", "").strip()
           build_time = os.environ["BUILD_TIME"].strip()
           base_version = os.environ["BASE_VERSION"].strip()
           version_suffix = os.environ.get("VERSION_SUFFIX", "").strip()
@@ -392,13 +445,28 @@ jobs:
               body = custom_notes + "\n"
           else:
               prev_ref = ""
+              prev_sha = ""
+              prev_label = ""
               if mode == "nightly":
-                  if prev_nightly and prev_nightly != target:
-                      prev_ref = prev_nightly
+                  if nightly_base_sha:
+                      prev_ref = nightly_base_sha
+                      prev_sha = nightly_base_sha
+                      prev_label = nightly_base_label or nightly_base_sha[:7]
               else:
-                  tags = [t for t in git("tag", "--sort=-v:refname").splitlines() if t and t != "nightly" and t != tag]
+                  tags = [
+                      t
+                      for t in git(
+                          "-c", "versionsort.suffix=-",
+                          "tag", "--merged", target,
+                          "--list", "v[0-9]*",
+                          "--sort=-v:refname",
+                      ).splitlines()
+                      if t and t != tag
+                  ]
                   if tags:
                       prev_ref = tags[0]
+                      prev_sha = git("rev-parse", "--verify", f"refs/tags/{prev_ref}^{{commit}}")
+                      prev_label = prev_ref
 
               rev_range = f"{prev_ref}..{target}" if prev_ref else target
               log_args = ["log", "--no-merges", "--pretty=format:%h%x09%s"]
@@ -439,7 +507,10 @@ jobs:
                   lines.append(f"Automated nightly build `{nightly_label}` from commit [`{short_sha}`](https://github.com/{repo}/commit/{target}).")
                   lines.append("")
                   if prev_ref:
-                      lines.append(f"### Changes Since Previous Nightly (`{prev_ref[:7]}`)")
+                      if nightly_base_kind == "versioned":
+                          lines.append(f"### Changes Since {prev_label}")
+                      else:
+                          lines.append(f"### Changes Since Previous Nightly (`{prev_label}`)")
                   else:
                       lines.append("### Recent Commits")
               else:
@@ -457,8 +528,7 @@ jobs:
                   lines.append(f"- Rebuilt from commit [`{short_sha}`](https://github.com/{repo}/commit/{target}).")
                   lines.append("")
 
-              if prev_ref:
-                  prev_label = prev_ref[:7] if mode == "nightly" else prev_ref
+              if prev_ref and prev_sha != target:
                   lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_label}...{short_sha if mode == 'nightly' else tag}")
 
               body = "\n".join(lines).rstrip() + "\n"
